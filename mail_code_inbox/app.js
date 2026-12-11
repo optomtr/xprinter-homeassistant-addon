@@ -61,6 +61,27 @@ function normalizeLocalPart(value) {
   return local;
 }
 
+function attachmentMeta(value) {
+  try {
+    const list = JSON.parse(value || "[]");
+    return Array.isArray(list) ? list.slice(0, 20).map((item) => ({
+      name: String(item?.name || "").slice(0, 200), type: String(item?.type || "").slice(0, 100),
+      size: Number.isSafeInteger(item?.size) && item.size >= 0 ? item.size : 0,
+    })) : [];
+  } catch {
+    return [];
+  }
+}
+
+function attachmentCount(value) {
+  return attachmentMeta(value).length;
+}
+
+// The ERP shows the letter as text: control characters (except tabs and line breaks) are dropped.
+function plainText(value) {
+  return String(value || "").replace(/\r\n?/gu, "\n").replace(/[\u0000-\u0008\u000b-\u001f\u007f]/gu, "").slice(0, 200_000);
+}
+
 export async function startApp(options) {
   const {
     dbPath, mailDomain, adminPassword, apiKey, relayKey, appOrigin,
@@ -100,6 +121,12 @@ export async function startApp(options) {
   const getMessage = db.prepare("SELECT id, recipient, sender, subject, body, code, received_at AS receivedAt FROM messages WHERE id = ?");
   const deleteMessage = db.prepare("DELETE FROM messages WHERE id = ?");
   const findAddressByLocal = db.prepare("SELECT id, enabled FROM addresses WHERE local_part = ?");
+  // ERP letters (0.5.2): newest first, a page at a time; `before` is the id of the last letter on the previous page.
+  const erpMessages = db.prepare(`SELECT m.id, m.recipient, m.sender, m.subject, m.code, m.received_at AS receivedAt,
+    m.attachments FROM messages m WHERE m.address_id = ? AND (? IS NULL OR m.recipient = ?) AND (? IS NULL OR m.id < ?)
+    ORDER BY m.id DESC LIMIT ?`);
+  const erpMessage = db.prepare(`SELECT m.id, m.recipient, m.sender, m.subject, m.body, m.code, m.received_at AS receivedAt,
+    m.attachments, a.local_part AS localPart FROM messages m JOIN addresses a ON a.id = m.address_id WHERE m.id = ?`);
   const latestCode = db.prepare(`SELECT id, recipient, sender, subject, code, received_at AS receivedAt
     FROM messages WHERE address_id = ? AND code IS NOT NULL AND received_at >= ?
     AND (? IS NULL OR recipient = ?) ORDER BY received_at DESC, id DESC LIMIT 1`);
@@ -195,6 +222,28 @@ export async function startApp(options) {
           const address = findAddressByLocal.get(parsed.base);
           const message = address ? latestCode.get(address.id, since, parsed.exact, parsed.exact) : undefined;
           return json(res, 200, { message: message || null });
+        }
+        if (method === "GET" && path === "/api/erp/messages") {
+          const parsed = parseAddress(url.searchParams.get("address"));
+          if (!parsed) return json(res, 400, { error: "Invalid address" });
+          const limitText = url.searchParams.get("limit");
+          const limit = limitText === null ? 20 : Number(limitText);
+          if (!Number.isSafeInteger(limit) || limit < 1 || limit > 50) return json(res, 400, { error: "Invalid limit" });
+          const beforeText = url.searchParams.get("before");
+          const before = beforeText === null || beforeText === "" ? null : parseId(beforeText);
+          if (beforeText && !before) return json(res, 400, { error: "Invalid before" });
+          const address = findAddressByLocal.get(parsed.base);
+          const rows = address ? erpMessages.all(address.id, parsed.exact, parsed.exact, before, before, limit + 1) : [];
+          const page = rows.slice(0, limit).map(({ attachments, ...message }) => ({ ...message, attachments: attachmentCount(attachments) }));
+          return json(res, 200, { messages: page, nextBefore: rows.length > limit ? page[page.length - 1].id : null });
+        }
+        const erpMessageMatch = /^\/api\/erp\/messages\/(\d+)$/u.exec(path);
+        if (method === "GET" && erpMessageMatch) {
+          const id = parseId(erpMessageMatch[1]);
+          const row = id ? erpMessage.get(id) : undefined;
+          if (!row) return json(res, 404, { error: "Message not found" });
+          const { body, attachments, ...message } = row;
+          return json(res, 200, { message: { ...message, text: plainText(body), attachments: attachmentMeta(attachments) } });
         }
         return json(res, 404, { error: "Not found" });
       }

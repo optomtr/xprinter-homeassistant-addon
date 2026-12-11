@@ -35,6 +35,8 @@ function createMailInboxClient({ baseUrl, apiKey, timeoutMs = 3000 }) {
     listAddresses: () => request('/api/erp/addresses'),
     createAddress: (localPart, label = '') => request('/api/erp/addresses', { method: 'POST', body: { localPart, label } }),
     latestCode: (address, since = Date.now() - 10 * 60_000) => request(`/api/erp/codes/latest?${new URLSearchParams({ address, since: String(since) })}`),
+    listMessages: (address, { limit = 20, before } = {}) => request(`/api/erp/messages?${new URLSearchParams({ address, limit: String(limit), ...(before ? { before: String(before) } : {}) })}`),
+    getMessage: (id) => request(`/api/erp/messages/${encodeURIComponent(String(id))}`),
   };
 }
 

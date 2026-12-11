@@ -28,5 +28,7 @@ ERP-бэкенд обращается к `http://homeassistant.local:3010`, пе
 - `GET /api/erp/addresses` — список адресов.
 - `POST /api/erp/addresses` с JSON `{"localPart":"alice","label":"Алиса"}` — создать адрес, повторный вызов идемпотентен.
 - `GET /api/erp/codes/latest?address=alice%40bmssmart.uz&since=TIMESTAMP_MS` — последний код после указанного времени, либо `message: null`. Без `since` ищет за 10 минут.
+- `GET /api/erp/messages?address=alice%40bmssmart.uz&limit=20&before=ID` — письма адреса, новые сверху: `id`, `recipient`, `sender`, `subject`, `code`, `receivedAt`, `attachments` (число вложений). `limit` от 1 до 50 (по умолчанию 20); следующая страница — `before=` из ответа `nextBefore` (`null` — писем больше нет). Адрес с `+метка` отдаёт только письма на эту метку.
+- `GET /api/erp/messages/ID` — письмо целиком: `text` (только текст; письмо в HTML переведено в текст без скриптов и картинок), `attachments` — имена, типы и размеры вложений (сами вложения не хранятся), `localPart` — ящик письма. Нет письма — 404.
 
 Веб-интерфейс открывается кнопкой в Home Assistant, в том числе с телефона через существующий адрес Home Assistant. Создайте первый адрес и отправьте на него письмо из внешнего почтового сервиса для проверки доставки.

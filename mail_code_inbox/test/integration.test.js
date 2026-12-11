@@ -190,3 +190,109 @@ test("creates an address and receives a code through SMTP", async () => {
     rmSync(folder, { recursive: true, force: true });
   }
 });
+
+test("ERP reads whole letters of an address as safe text, newest first, page by page", async () => {
+  const folder = mkdtempSync(join(tmpdir(), "mail-code-letters-"));
+  const apiKey = "local-erp-api-key-at-least-24-chars";
+  const app = await startApp({
+    dbPath: join(folder, "inbox.sqlite"),
+    mailDomain: "bmssmart.uz",
+    adminPassword: "local-test-password-123",
+    apiKey,
+    httpPort: 0,
+    smtpPort: 0,
+  });
+  const base = `http://127.0.0.1:${app.httpAddress.port}`;
+  const erp = async (path, key = apiKey) => {
+    const response = await fetch(`${base}${path}`, { headers: { "X-API-Key": key } });
+    return { status: response.status, data: await response.json() };
+  };
+  const smtp = nodemailer.createTransport({ host: "127.0.0.1", port: app.smtpAddress.port, secure: false, ignoreTLS: true });
+  try {
+    const created = await fetch(`${base}/api/erp/addresses`, {
+      method: "POST", headers: { "X-API-Key": apiKey, "Content-Type": "application/json" }, body: JSON.stringify({ localPart: "letters" }),
+    });
+    assert.equal(created.status, 201);
+    await smtp.sendMail({ from: "first@example.net", to: "letters@bmssmart.uz", subject: "Первое", text: "Здравствуйте!\nВаш код: 111222\n<script>alert(1)</script>" });
+    await smtp.sendMail({
+      from: "Shop <shop@example.net>", to: "letters+shop@bmssmart.uz", subject: "Только HTML",
+      html: '<html><head><style>.x{color:#000000}</style><script>window.stolen=1</script></head><body><p>Привет &amp; добро пожаловать</p>'
+        + '<img src="https://tracker.example/pixel.gif" onerror="alert(2)"><a href="https://example.net/confirm?a=1&amp;b=2">Подтвердить</a>'
+        + '<a href="javascript:alert(3)">тут</a><div>Код подтверждения: 333444</div></body></html>',
+      attachments: [{ filename: "договор.pdf", content: Buffer.alloc(1234, 1) }],
+    });
+    await smtp.sendMail({ from: "third@example.net", to: "letters@bmssmart.uz", subject: "Третье", text: "Без кода" });
+
+    assert.equal((await erp("/api/erp/messages?address=letters%40bmssmart.uz", "wrong")).status, 401);
+    assert.equal((await erp("/api/erp/messages?address=letters%40other.example")).status, 400);
+    assert.equal((await erp("/api/erp/messages?address=letters%40bmssmart.uz&limit=0")).status, 400);
+    assert.equal((await erp("/api/erp/messages?address=letters%40bmssmart.uz&limit=51")).status, 400);
+    assert.equal((await erp("/api/erp/messages?address=letters%40bmssmart.uz&before=abc")).status, 400);
+    assert.deepEqual((await erp("/api/erp/messages?address=nobody%40bmssmart.uz")).data, { messages: [], nextBefore: null });
+
+    const all = await erp("/api/erp/messages?address=letters%40bmssmart.uz");
+    assert.equal(all.status, 200);
+    assert.deepEqual(all.data.messages.map((m) => m.subject), ["Третье", "Только HTML", "Первое"]);
+    assert.equal(all.data.nextBefore, null);
+    const htmlRow = all.data.messages[1];
+    assert.deepEqual(Object.keys(htmlRow).sort(), ["attachments", "code", "id", "receivedAt", "recipient", "sender", "subject"]);
+    assert.equal(htmlRow.code, "333444");
+    assert.equal(htmlRow.attachments, 1);
+    assert.equal(htmlRow.sender, "shop@example.net");
+    assert.equal("body" in htmlRow || "text" in htmlRow, false, "the list never carries letter text");
+
+    const first = await erp("/api/erp/messages?address=letters%40bmssmart.uz&limit=2");
+    assert.deepEqual(first.data.messages.map((m) => m.subject), ["Третье", "Только HTML"]);
+    assert.equal(first.data.nextBefore, htmlRow.id);
+    const second = await erp(`/api/erp/messages?address=letters%40bmssmart.uz&limit=2&before=${first.data.nextBefore}`);
+    assert.deepEqual(second.data.messages.map((m) => m.subject), ["Первое"]);
+    assert.equal(second.data.nextBefore, null);
+    const alias = await erp("/api/erp/messages?address=letters%2Bshop%40bmssmart.uz");
+    assert.deepEqual(alias.data.messages.map((m) => m.subject), ["Только HTML"]);
+
+    const html = await erp(`/api/erp/messages/${htmlRow.id}`);
+    assert.equal(html.status, 200);
+    const letter = html.data.message;
+    assert.equal(letter.localPart, "letters");
+    assert.equal(letter.recipient, "letters+shop@bmssmart.uz");
+    assert.equal("body" in letter || "html" in letter, false);
+    assert.match(letter.text, /Привет & добро пожаловать/u);
+    assert.match(letter.text, /Подтвердить \(https:\/\/example\.net\/confirm\?a=1&b=2\)/u);
+    assert.match(letter.text, /333444/u);
+    assert.doesNotMatch(letter.text, /<|stolen|pixel\.gif|onerror|javascript:|color:/u);
+    assert.deepEqual(letter.attachments, [{ name: "договор.pdf", type: "application/pdf", size: 1234 }]);
+
+    const plain = await erp(`/api/erp/messages/${all.data.messages[2].id}`);
+    assert.equal(plain.data.message.text, "Здравствуйте!\nВаш код: 111222\n<script>alert(1)</script>", "plain text is kept as is — the ERP escapes it");
+    assert.deepEqual(plain.data.message.attachments, []);
+    assert.equal((await erp("/api/erp/messages/999999")).status, 404);
+    assert.equal((await erp("/api/erp/messages/999999")).data.error, "Message not found");
+    assert.equal((await erp(`/api/erp/messages/${htmlRow.id}`, "wrong")).status, 401);
+    assert.equal((await erp("/api/erp/unknown")).data.error, "Not found");
+    const client = mailClient.createMailInboxClient({ baseUrl: base, apiKey });
+    assert.equal((await client.listMessages("letters@bmssmart.uz", { limit: 1 })).messages[0].subject, "Третье");
+    assert.equal((await client.getMessage(htmlRow.id)).message.code, "333444");
+  } finally {
+    smtp.close();
+    await app.close();
+    rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+test("an older database gains the attachments column without losing letters", () => {
+  const folder = mkdtempSync(join(tmpdir(), "mail-code-upgrade-"));
+  const path = join(folder, "inbox.sqlite");
+  try {
+    const old = openDatabase(path);
+    old.exec("ALTER TABLE messages DROP COLUMN attachments");
+    const address = old.prepare("INSERT INTO addresses(local_part, label, created_at) VALUES ('old', '', 1)").run();
+    old.prepare("INSERT INTO messages(address_id, recipient, sender, subject, body, code, received_at) VALUES (?, 'old@bmssmart.uz', 's', 'S', 'B', NULL, 1)")
+      .run(address.lastInsertRowid);
+    old.close();
+    const db = openDatabase(path);
+    assert.deepEqual(db.prepare("SELECT body, attachments FROM messages").get(), { body: "B", attachments: "[]" });
+    db.close();
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+});

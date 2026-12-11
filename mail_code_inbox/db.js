@@ -31,5 +31,8 @@ export function openDatabase(path) {
       expires_at INTEGER NOT NULL
     );
   `);
+  // 0.5.2: attachment names and sizes for the ERP letter view (contents are never stored).
+  const columns = db.prepare("PRAGMA table_info(messages)").all().map((column) => column.name);
+  if (!columns.includes("attachments")) db.exec("ALTER TABLE messages ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'");
   return db;
 }

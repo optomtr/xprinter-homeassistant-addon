@@ -30,26 +30,50 @@ export function repairStoredCodes(db) {
   })();
 }
 
-function htmlToText(html) {
-  return html
-    .replace(/<\s*(?:br|\/p|\/div|\/tr|\/li)\b[^>]*>/giu, "\n")
-    .replace(/<[^>]+>/gu, " ")
-    .replace(/&nbsp;|&#160;/giu, " ")
-    .replace(/&amp;/giu, "&")
-    .replace(/&lt;/giu, "<")
-    .replace(/&gt;/giu, ">")
-    .replace(/&#(\d+);/gu, (match, number) => {
-      const point = Number(number);
-      return point > 0 && point <= 0x10ffff ? String.fromCodePoint(point) : match;
+const NAMED_ENTITIES = { nbsp: " ", amp: "&", lt: "<", gt: ">", quot: "\"", apos: "'", laquo: "«", raquo: "»", mdash: "—", ndash: "–", hellip: "…", copy: "©", reg: "®", trade: "™" };
+
+function decodeEntities(text) {
+  return text.replace(/&(?:#(\d{1,7})|#x([\da-f]{1,6})|([a-z]{2,8}));/giu, (match, decimal, hex, name) => {
+    if (name) return NAMED_ENTITIES[name.toLowerCase()] ?? match;
+    const point = decimal ? Number(decimal) : Number.parseInt(hex, 16);
+    return point > 0 && point <= 0x10ffff ? String.fromCodePoint(point) : match;
+  });
+}
+
+// Letters that came only as HTML are kept as plain text: scripts, styles and images are dropped,
+// a link keeps its visible words and its address in brackets (the ERP never renders it as HTML).
+export function htmlToText(html) {
+  return decodeEntities(String(html)
+    .replace(/<!--[\s\S]*?-->/gu, " ")
+    .replace(/<(script|style|head|title|template|noscript|svg)\b[\s\S]*?<\/\1\s*>/giu, " ")
+    .replace(/<a\b[^>]*?\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))[^>]*>([\s\S]*?)<\/a\s*>/giu, (match, dq, sq, bare, inner) => {
+      // Entities are decoded once, for the whole text below; here only the scheme is checked.
+      const href = (dq ?? sq ?? bare ?? "").trim();
+      const words = inner.replace(/<[^>]*>/gu, " ").replace(/\s+/gu, " ").trim();
+      if (!/^(?:https?:|mailto:)/iu.test(decodeEntities(href))) return words;
+      return words && decodeEntities(words) !== decodeEntities(href) ? `${words} (${href})` : href;
     })
-    .replace(/[ \t]+/gu, " ");
+    .replace(/<\s*(?:br|\/p|\/div|\/tr|\/li|\/h[1-6]|\/table)\b[^>]*>/giu, "\n")
+    .replace(/<[^>]*>/gu, " "))
+    .replace(/[ \t\u00a0]+/gu, " ")
+    .replace(/ *\n */gu, "\n")
+    .replace(/\n{3,}/gu, "\n\n")
+    .trim();
+}
+
+function attachmentList(email) {
+  return (Array.isArray(email.attachments) ? email.attachments : []).slice(0, 20).map((item) => ({
+    name: String(item.filename || "").replace(/[\u0000-\u001f\u007f]/gu, "").slice(0, 200),
+    type: String(item.mimeType || "").slice(0, 100),
+    size: item.content?.byteLength ?? item.content?.length ?? 0,
+  }));
 }
 
 export function createMailStore({ db, mailDomain }) {
   const findAddress = db.prepare("SELECT id FROM addresses WHERE local_part = ? AND enabled = 1");
   const insertMessage = db.prepare(`
-    INSERT INTO messages(address_id, recipient, sender, subject, body, code, received_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO messages(address_id, recipient, sender, subject, body, code, received_at, attachments)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   function findRecipient(value) {
@@ -70,13 +94,14 @@ export function createMailStore({ db, mailDomain }) {
     const code = extractCode(`${email.subject || ""}\n${body}`);
     const sender = email.from?.address || fallbackSender || "unknown";
     const receivedAt = Date.now();
+    const attachments = JSON.stringify(attachmentList(email));
     return db.transaction(() => {
       let stored = 0;
       for (const value of recipients) {
         const address = findRecipient(value);
         // An address may be disabled after SMTP RCPT TO or webhook delivery.
         if (!address) continue;
-        insertMessage.run(address.id, address.recipient, sender, email.subject || "Без темы", body, code, receivedAt);
+        insertMessage.run(address.id, address.recipient, sender, email.subject || "Без темы", body, code, receivedAt, attachments);
         stored += 1;
       }
       return stored;

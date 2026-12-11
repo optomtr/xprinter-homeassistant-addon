@@ -39,6 +39,8 @@
 | Список адресов | `GET /api/erp/addresses` |
 | Создать адрес | `POST /api/erp/addresses` с JSON `{"localPart":"alice","label":"Алиса"}` |
 | Последний код | `GET /api/erp/codes/latest?address=alice%40bmssmart.uz&since=TIMESTAMP_MS` |
+| Письма адреса (с 0.5.2) | `GET /api/erp/messages?address=alice%40bmssmart.uz&limit=20&before=ID` |
+| Письмо целиком (с 0.5.2) | `GET /api/erp/messages/ID` — `text` только текстом, вложения — имена и размеры |
 
 `since` — Unix время в миллисекундах. Без него сервис ищет за последние 10 минут. Ответ содержит `message` с полем `code` или `message: null`. Повторное создание адреса возвращает существующий адрес (`created: false`). Ошибка ключа — HTTP 401.
 

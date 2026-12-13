@@ -162,6 +162,13 @@ Starting with version `1.0.4`, gap sensing remains enabled while tear mode is
 disabled. The next label stays aligned with the printhead without feeding an
 extra blank label.
 
+Starting with version `1.8.0`, one request prints up to 200 copies. The job is
+sent in portions (one bitmap per portion, one `PRINT 1,1` per label) and the
+next portion waits until the printer has finished the previous one. Progress:
+`GET /jobs/<job_id>` (the id comes back in every print answer). Uploaded files
+are scaled in grayscale to the exact printer dots and binarized last; send
+`mode=photo` to dither photos instead of thresholding them.
+
 ## Manual media adjustment
 
 Open the add-on **Configuration** tab and adjust:

@@ -40,7 +40,7 @@ MAX_COPIES = 200
 DEFAULT_PORTION = 20
 # How long a print request waits for its first portion to reach the printer
 # before answering "queued" (another job may still be printing).
-FIRST_PORTION_WAIT_SECONDS = 8.0
+FIRST_PORTION_WAIT_SECONDS = 5.0
 # TSPL <ESC>!? status bits.
 STATUS_HEAD_OPEN = 0x01
 STATUS_PAPER_JAM = 0x02

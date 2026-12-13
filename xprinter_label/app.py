@@ -2,10 +2,14 @@ import base64
 import io
 import json
 import os
+import queue
+import re
 import subprocess
 import tempfile
 import threading
-from dataclasses import dataclass
+import time
+import uuid
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import qrcode
@@ -21,14 +25,46 @@ DPI = 203
 # XP-365B is a 203 DPI printer. In TSPL media settings it is more stable to
 # use the practical 8 dots/mm pitch: 30x20 -> 240x160, 60x100 -> 480x800.
 DOTS_PER_MM = 8
-FONT_PATH = "/usr/share/fonts/ttf-dejavu/DejaVuSans-Bold.ttf"
+FONT_PATH = os.environ.get(
+    "XPRINTER_FONT_PATH", "/usr/share/fonts/ttf-dejavu/DejaVuSans-Bold.ttf"
+)
 OPTIONS_PATH = "/data/options.json"
 SMALL_TEMPLATE_PATH = "/template.png"
 BUILTIN_TEMPLATE_DIR = Path("/templates")
 
+# Copies per request. Every job is sent to the printer in portions: each
+# portion carries ONE bitmap followed by one PRINT per label, and the next
+# portion is sent only after the previous one has been printed.
+MAX_COPIES = 200
+# Portion size when cooling pauses are disabled (pause_every = 0).
+DEFAULT_PORTION = 20
+# How long a print request waits for its first portion to reach the printer
+# before answering "queued" (another job may still be printing).
+FIRST_PORTION_WAIT_SECONDS = 5.0
+# TSPL <ESC>!? status bits.
+STATUS_HEAD_OPEN = 0x01
+STATUS_PAPER_JAM = 0x02
+STATUS_PAPER_EMPTY = 0x04
+STATUS_RIBBON_EMPTY = 0x08
+STATUS_PAUSED = 0x10
+STATUS_PRINTING = 0x20
+STATUS_FATAL_ERRORS = {
+    STATUS_HEAD_OPEN: "printer head is open",
+    STATUS_PAPER_JAM: "paper jam",
+    STATUS_PAPER_EMPTY: "out of labels",
+    STATUS_RIBBON_EMPTY: "out of ribbon",
+}
+
 app = Flask(__name__)
 usb_lock = threading.Lock()
 labels_since_pause = 0
+# Monotonic time before which the next label must not start (cooling pause).
+cooldown_until = 0.0
+# None = not probed yet, False = the printer does not answer <ESC>!? over USB.
+status_supported = None
+# Injected in tests.
+sleep = time.sleep
+monotonic = time.monotonic
 
 
 @dataclass(frozen=True)
@@ -331,19 +367,97 @@ def to_monochrome(image, invert_image=False, threshold=180):
     return image.point(lambda pixel: 0 if pixel < threshold else 255, "1")
 
 
-def render_pdf_first_page(data, target_width, target_height):
+def to_grayscale(image):
+    """EXIF-rotated, alpha flattened on white, 8-bit grayscale."""
+    image = ImageOps.exif_transpose(image)
+    if image.mode in {"RGBA", "LA", "PA"} or (
+        image.mode == "P" and "transparency" in image.info
+    ):
+        background = Image.new("RGBA", image.size, "white")
+        background.alpha_composite(image.convert("RGBA"))
+        image = background.convert("RGB")
+    return image.convert("L")
+
+
+def binarize(gray, threshold=180, invert_image=False, photo=False):
+    """Grayscale already at printer resolution -> 1-bit label image.
+
+    Text, logos and line art use a hard threshold: no dithering grain, and the
+    "sharpness" slider moves the threshold. Floyd-Steinberg dithering is used
+    only for photos, where halftones matter more than edges.
+    """
+    gray = ImageOps.autocontrast(gray)
+    if invert_image:
+        gray = ImageOps.invert(gray)
+    if photo:
+        return gray.convert("1", dither=Image.Dither.FLOYDSTEINBERG)
+    return gray.point(lambda pixel: 0 if pixel < threshold else 255, "1")
+
+
+def fitted_size(source_width, source_height, box_width, box_height, fit):
+    if fit == "stretch":
+        return box_width, box_height
+    if fit == "cover":
+        scale = max(box_width / source_width, box_height / source_height)
+    else:
+        scale = min(box_width / source_width, box_height / source_height)
+    return (
+        max(1, round(source_width * scale)),
+        max(1, round(source_height * scale)),
+    )
+
+
+def pdf_page_size(pdf_path):
+    """First page size in points, rotation applied, or None."""
+    try:
+        result = subprocess.run(
+            ["pdfinfo", "-f", "1", "-l", "1", str(pdf_path)],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    size = re.search(r"Page\s+1\s+size:\s*([\d.]+)\s*x\s*([\d.]+)", result.stdout)
+    size = size or re.search(r"Page size:\s*([\d.]+)\s*x\s*([\d.]+)", result.stdout)
+    if not size:
+        return None
+    width, height = float(size.group(1)), float(size.group(2))
+    rotation = re.search(r"Page\s+(?:1\s+)?rot:\s*(\d+)", result.stdout)
+    if rotation and int(rotation.group(1)) % 180 == 90:
+        width, height = height, width
+    if width <= 0 or height <= 0:
+        return None
+    return width, height
+
+
+def render_pdf_first_page(data, box_width, box_height, fit="contain"):
+    """Rasterize page 1 straight into printer dots.
+
+    Vector text is rendered by poppler at the exact size it will be printed
+    (203 dpi printer pixels), so nothing is resampled afterwards.
+    """
     with tempfile.TemporaryDirectory() as tmpdir:
         pdf_path = Path(tmpdir) / "upload.pdf"
         output_prefix = Path(tmpdir) / "page"
         pdf_path.write_bytes(data)
+        page = pdf_page_size(pdf_path)
+        if page:
+            width, height = fitted_size(page[0], page[1], box_width, box_height, fit)
+            scale_args = ["-scale-to-x", str(width), "-scale-to-y", str(height)]
+        else:
+            # Unknown page size: render at twice the printer resolution and let
+            # the LANCZOS fit bring it down.
+            scale_args = ["-r", str(DOTS_PER_MM * 25.4 * 2)]
         subprocess.run(
             [
                 "pdftoppm",
                 "-f",
                 "1",
                 "-singlefile",
-                "-r",
-                str(DPI),
+                *scale_args,
+                "-gray",
                 "-png",
                 str(pdf_path),
                 str(output_prefix),
@@ -358,11 +472,18 @@ def render_pdf_first_page(data, target_width, target_height):
         return image
 
 
-def load_uploaded_image(data, filename="", content_type=""):
+def is_pdf(filename="", content_type=""):
     suffix = Path(filename or "").suffix.lower()
-    content_type = (content_type or "").lower()
-    if suffix == ".pdf" or content_type == "application/pdf":
-        return render_pdf_first_page(data, 1, 1)
+    return suffix == ".pdf" or (content_type or "").lower() == "application/pdf"
+
+
+def load_uploaded_image(data, filename="", content_type="", box=None, fit="contain"):
+    if is_pdf(filename, content_type) or data[:5] == b"%PDF-":
+        box_width, box_height = box or (
+            PROFILES["large_60x100"].width_dots,
+            PROFILES["large_60x100"].height_dots,
+        )
+        return render_pdf_first_page(data, box_width, box_height, fit)
 
     try:
         image = Image.open(io.BytesIO(data))
@@ -408,18 +529,29 @@ def make_file_label(
     invert_image=False,
     full_bleed=False,
     threshold=180,
+    photo=False,
 ):
+    """Uploaded PNG/JPEG/PDF -> exact printer bitmap.
+
+    Order matters for quality: scale in grayscale with LANCZOS to the exact
+    size in printer dots first, binarize last. Binarizing first and scaling the
+    1-bit image afterwards (Pillow forces NEAREST for mode "1") breaks thin
+    strokes and makes every edge jagged.
+    """
     if fit not in {"contain", "cover", "stretch"}:
         raise ValueError("fit must be contain, cover, or stretch")
-
-    source = load_uploaded_image(data, filename, content_type)
-    source = to_monochrome(source, invert_image, threshold)
 
     label = Image.new("1", (profile.width_dots, profile.height_dots), 1)
     margin = 0 if full_bleed else profile.margin_dots
     box_width = profile.width_dots - margin * 2
     box_height = profile.height_dots - margin * 2
-    fitted = fit_image_to_box(source, box_width, box_height, fit)
+
+    source = load_uploaded_image(
+        data, filename, content_type, (box_width, box_height), fit
+    )
+    gray = to_grayscale(source)
+    fitted = fit_image_to_box(gray, box_width, box_height, fit)
+    fitted = binarize(fitted, threshold, invert_image, photo)
     x = margin + (box_width - fitted.width) // 2
     y = margin + (box_height - fitted.height) // 2
     label.paste(fitted, (x, y))
@@ -800,16 +932,11 @@ def parse_print_controls(profile):
     return speed, pause_every, pause_seconds
 
 
-def image_to_tspl(
-    image,
-    profile,
-    copies,
-    speed=None,
-    pause_every=0,
-    pause_seconds=0,
-    pause_offset=0,
-):
-    monochrome = image.convert("1")
+def image_to_bitmap(image, profile):
+    """1-bit label image -> TSPL BITMAP rows (no dithering ever)."""
+    if image.mode != "1":
+        image = image.convert("L").point(lambda pixel: 0 if pixel < 128 else 255, "1")
+    monochrome = image
     bitmap = bytearray()
 
     for y in range(profile.height_dots):
@@ -824,7 +951,16 @@ def image_to_tspl(
                 if bit_is_one:
                     value |= 1 << (7 - bit)
             bitmap.append(value)
+    return bytes(bitmap)
 
+
+def tspl_portion(bitmap, profile, count, speed=None):
+    """One USB write: media setup, ONE bitmap, then one PRINT per label.
+
+    The image buffer survives PRINT (only CLS clears it), so the bitmap is sent
+    once per portion instead of once per label. Each label still gets its own
+    PRINT 1,1, exactly like before, so every label is aligned to the gap.
+    """
     setup = (
         f"SIZE {profile.width_mm:g} mm,{profile.height_mm:g} mm\r\n"
         f"GAP {profile.gap_mm:g} mm,0 mm\r\n"
@@ -833,24 +969,281 @@ def image_to_tspl(
         "DIRECTION 1\r\n"
         "REFERENCE 0,0\r\n"
         "SET TEAR OFF\r\n"
-    ).encode("ascii")
-    label = (
         "CLS\r\n"
         f"BITMAP 0,0,{profile.bytes_per_row},{profile.height_dots},0,"
-    ).encode("ascii") + bytes(bitmap) + b"\r\nPRINT 1,1\r\n"
+    ).encode("ascii")
+    return setup + bitmap + b"\r\n" + b"PRINT 1,1\r\n" * count
 
-    payload = bytearray(setup)
-    delay_ms = round(pause_seconds * 1000)
-    for copy_number in range(1, copies + 1):
-        payload.extend(label)
-        if (
-            pause_every > 0
-            and delay_ms > 0
-            and (pause_offset + copy_number) % pause_every == 0
-        ):
-            payload.extend(f"DELAY {delay_ms}\r\n".encode("ascii"))
 
-    return bytes(payload)
+def plan_portions(copies, pause_every=0, pause_offset=0):
+    """Split copies into portions: [(count, cool_after), ...].
+
+    With pause_every > 0 a portion ends exactly where the cooling pause is due
+    (the counter continues across requests, pause_offset labels were already
+    printed since the last pause). Without pauses portions are DEFAULT_PORTION.
+    """
+    portions = []
+    remaining = copies
+    if pause_every > 0:
+        offset = pause_offset % pause_every
+        while remaining > 0:
+            count = min(remaining, pause_every - offset)
+            offset = (offset + count) % pause_every
+            portions.append((count, offset == 0))
+            remaining -= count
+    else:
+        while remaining > 0:
+            count = min(remaining, DEFAULT_PORTION)
+            portions.append((count, False))
+            remaining -= count
+    return portions
+
+
+def seconds_per_label(profile, speed=None):
+    speed = profile.speed if speed is None else speed
+    return (profile.height_mm + profile.gap_mm) / 25.4 / max(speed, 1) + 0.25
+
+
+class PrinterError(RuntimeError):
+    pass
+
+
+class PrinterSession:
+    """Claimed USB interface: bulk OUT for TSPL, bulk IN for status."""
+
+    def __init__(self):
+        self.device = None
+        self.out_endpoint = None
+        self.in_endpoint = None
+        self.detached = False
+        self.interface_number = 0
+
+    def __enter__(self):
+        device = usb.core.find(idVendor=VENDOR_ID, idProduct=PRODUCT_ID)
+        if device is None:
+            raise RuntimeError("Xprinter 1fc9:2016 is not connected")
+        self.device = device
+        try:
+            if device.is_kernel_driver_active(self.interface_number):
+                device.detach_kernel_driver(self.interface_number)
+                self.detached = True
+
+            device.set_configuration()
+            configuration = device.get_active_configuration()
+            interface = configuration[(self.interface_number, 0)]
+            self.out_endpoint = usb.util.find_descriptor(
+                interface,
+                custom_match=lambda item: (
+                    usb.util.endpoint_direction(item.bEndpointAddress)
+                    == usb.util.ENDPOINT_OUT
+                ),
+            )
+            self.in_endpoint = usb.util.find_descriptor(
+                interface,
+                custom_match=lambda item: (
+                    usb.util.endpoint_direction(item.bEndpointAddress)
+                    == usb.util.ENDPOINT_IN
+                ),
+            )
+            if self.out_endpoint is None:
+                raise RuntimeError("USB printer output endpoint was not found")
+
+            usb.util.claim_interface(device, self.interface_number)
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
+        return self
+
+    def write(self, payload):
+        self.out_endpoint.write(payload, timeout=10000)
+
+    def read_status(self):
+        """TSPL <ESC>!? -> status byte, or None if the printer does not answer."""
+        if self.in_endpoint is None:
+            return None
+        try:
+            self.out_endpoint.write(b"\x1b!?", timeout=1000)
+            answer = self.in_endpoint.read(64, timeout=500)
+        except usb.core.USBError:
+            return None
+        # <ESC>!? answers exactly one byte; anything else is not a TSPL status.
+        if len(answer) != 1:
+            return None
+        return int(answer[0])
+
+    def __exit__(self, exc_type, exc, traceback):
+        device = self.device
+        if device is None:
+            return False
+        try:
+            usb.util.release_interface(device, self.interface_number)
+        except usb.core.USBError:
+            pass
+        usb.util.dispose_resources(device)
+        if self.detached:
+            try:
+                device.attach_kernel_driver(self.interface_number)
+            except usb.core.USBError:
+                pass
+        return False
+
+
+def open_printer():
+    return PrinterSession()
+
+
+def printer_connected():
+    return usb.core.find(idVendor=VENDOR_ID, idProduct=PRODUCT_ID) is not None
+
+
+def wait_until_printed(session, count, label_seconds):
+    """Block until the portion just sent has left the printer.
+
+    Uses <ESC>!? when the printer answers it over USB; otherwise waits the
+    time the labels need at the configured speed. Errors (no labels, open
+    head, jam) must be seen three polls in a row before the job is failed.
+    """
+    global status_supported
+
+    expected = count * label_seconds
+    started = monotonic()
+    if status_supported is not False:
+        deadline = started + expected * 2 + 30
+        seen_printing = False
+        error_streak = 0
+        last_error = 0
+        while True:
+            sleep(0.5)
+            status = session.read_status()
+            elapsed = monotonic() - started
+            if status is None:
+                if status_supported is None:
+                    status_supported = False
+                break
+            status_supported = True
+            fatal = status & sum(STATUS_FATAL_ERRORS)
+            if fatal:
+                error_streak = error_streak + 1 if fatal == last_error else 1
+                last_error = fatal
+                if error_streak >= 3:
+                    reasons = [
+                        text for bit, text in STATUS_FATAL_ERRORS.items() if fatal & bit
+                    ]
+                    raise PrinterError(", ".join(reasons))
+                continue
+            error_streak = 0
+            if monotonic() > deadline:
+                return
+            if status & (STATUS_PRINTING | STATUS_PAUSED):
+                seen_printing = True
+                continue
+            if seen_printing or elapsed >= expected * 0.8:
+                return
+    remaining = expected - (monotonic() - started)
+    if remaining > 0:
+        sleep(remaining + 0.5)
+
+
+@dataclass
+class PrintJob:
+    kind: str
+    profile: "LabelProfile"
+    copies: int
+    bitmap: bytes
+    speed: float
+    pause_every: int
+    pause_seconds: float
+    id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
+    state: str = "queued"
+    sent: int = 0
+    printed: int = 0
+    portions_total: int = 0
+    error: str = ""
+    created: float = field(default_factory=time.time)
+    finished: float = 0.0
+    first_sent: threading.Event = field(default_factory=threading.Event)
+
+    def as_dict(self):
+        return {
+            "job_id": self.id,
+            "kind": self.kind,
+            "profile": self.profile.name,
+            "state": self.state,
+            "copies": self.copies,
+            "sent": self.sent,
+            "printed": self.printed,
+            "portions": self.portions_total,
+            "error": self.error or None,
+        }
+
+
+job_queue = queue.Queue()
+jobs = {}
+jobs_lock = threading.Lock()
+worker_thread = None
+
+
+def run_job(job):
+    """Send a job portion by portion; called by the worker thread."""
+    global labels_since_pause, cooldown_until
+
+    pause_offset = labels_since_pause if job.pause_every > 0 else 0
+    portions = plan_portions(job.copies, job.pause_every, pause_offset)
+    job.portions_total = len(portions)
+    label_seconds = seconds_per_label(job.profile, job.speed)
+    job.state = "printing"
+    try:
+        for count, cool_after in portions:
+            wait = cooldown_until - monotonic()
+            if wait > 0:
+                sleep(wait)
+            payload = tspl_portion(job.bitmap, job.profile, count, job.speed)
+            with usb_lock:
+                with open_printer() as session:
+                    session.write(payload)
+                    job.sent += count
+                    job.first_sent.set()
+                    if job.pause_every > 0:
+                        labels_since_pause = (labels_since_pause + count) % job.pause_every
+                    wait_until_printed(session, count, label_seconds)
+            job.printed += count
+            if cool_after and job.pause_seconds > 0:
+                cooldown_until = monotonic() + job.pause_seconds
+        job.state = "done"
+    except Exception as error:  # the worker must survive any failure
+        job.state = "error"
+        job.error = str(error) or error.__class__.__name__
+    finally:
+        job.finished = time.time()
+        job.first_sent.set()
+
+
+def print_worker():
+    while True:
+        job = job_queue.get()
+        try:
+            if job.state == "queued":
+                run_job(job)
+        finally:
+            job_queue.task_done()
+
+
+def ensure_worker():
+    global worker_thread
+    with jobs_lock:
+        if worker_thread is None or not worker_thread.is_alive():
+            worker_thread = threading.Thread(
+                target=print_worker, name="xprinter-jobs", daemon=True
+            )
+            worker_thread.start()
+
+
+def remember_job(job):
+    with jobs_lock:
+        jobs[job.id] = job
+        finished = [item for item in jobs.values() if item.state in {"done", "error"}]
+        for old in sorted(finished, key=lambda item: item.created)[:-50]:
+            jobs.pop(old.id, None)
 
 
 def send_print_job(
@@ -860,79 +1253,55 @@ def send_print_job(
     speed,
     pause_every,
     pause_seconds,
+    kind="label",
 ):
-    global labels_since_pause
+    """Queue a job, wait briefly for its first portion, return the job.
 
-    with usb_lock:
-        pause_offset = labels_since_pause if pause_every > 0 else 0
-        payload = image_to_tspl(
-            image,
-            profile,
-            copies,
-            speed,
-            pause_every,
-            pause_seconds,
-            pause_offset,
-        )
-        send_usb(payload)
-        labels_since_pause = (
-            (pause_offset + copies) % pause_every if pause_every > 0 else 0
-        )
+    Raises RuntimeError when the printer is missing or the first portion
+    failed, so the HTTP answer stays 503 exactly as before.
+    """
+    if not printer_connected():
+        raise RuntimeError("Xprinter 1fc9:2016 is not connected")
+    job = PrintJob(
+        kind=kind,
+        profile=profile,
+        copies=copies,
+        bitmap=image_to_bitmap(image, profile),
+        speed=profile.speed if speed is None else speed,
+        pause_every=pause_every,
+        pause_seconds=pause_seconds,
+    )
+    remember_job(job)
+    ensure_worker()
+    job_queue.put(job)
+    job.first_sent.wait(FIRST_PORTION_WAIT_SECONDS)
+    if job.state == "error" and job.sent == 0:
+        raise RuntimeError(job.error)
+    return job
 
 
 def send_usb(payload):
-    device = usb.core.find(idVendor=VENDOR_ID, idProduct=PRODUCT_ID)
-    if device is None:
-        raise RuntimeError("Xprinter 1fc9:2016 is not connected")
+    with open_printer() as session:
+        session.write(payload)
 
-    interface_number = 0
-    detached = False
 
-    try:
-        if device.is_kernel_driver_active(interface_number):
-            device.detach_kernel_driver(interface_number)
-            detached = True
-
-        device.set_configuration()
-        configuration = device.get_active_configuration()
-        interface = configuration[(interface_number, 0)]
-        endpoint = usb.util.find_descriptor(
-            interface,
-            custom_match=lambda item: (
-                usb.util.endpoint_direction(item.bEndpointAddress)
-                == usb.util.ENDPOINT_OUT
-            ),
-        )
-        if endpoint is None:
-            raise RuntimeError("USB printer output endpoint was not found")
-
-        usb.util.claim_interface(device, interface_number)
-        endpoint.write(payload, timeout=10000)
-    finally:
-        try:
-            usb.util.release_interface(device, interface_number)
-        except usb.core.USBError:
-            pass
-        usb.util.dispose_resources(device)
-        if detached:
-            try:
-                device.attach_kernel_driver(interface_number)
-            except usb.core.USBError:
-                pass
+def parse_copies(body):
+    copies = int(body.get("copies", 1))
+    if not 1 <= copies <= MAX_COPIES:
+        raise ValueError(f"copies must be between 1 and {MAX_COPIES}")
+    return copies
 
 
 def parse_qr_request():
     body = get_request_data()
     text = str(body.get("text", "ID:ASD-1294")).strip()
     qr_payload = str(body.get("qr", "ASD-1294")).strip()
-    copies = int(body.get("copies", 1))
+    copies = parse_copies(body)
 
     if not text or not qr_payload:
         raise ValueError("text and qr must not be empty")
     if len(text) > 18:
         raise ValueError("text must contain at most 18 characters")
-    if not 1 <= copies <= 20:
-        raise ValueError("copies must be between 1 and 20")
 
     return text, qr_payload, copies
 
@@ -940,7 +1309,7 @@ def parse_qr_request():
 def parse_text_request():
     body = get_request_data()
     text = str(body.get("text", "")).strip()
-    copies = int(body.get("copies", 1))
+    copies = parse_copies(body)
     font_size = int(body.get("font_size", 22))
     align = str(body.get("align", "center")).strip().lower()
     profile = get_profile(body.get("profile"))
@@ -951,8 +1320,6 @@ def parse_text_request():
         raise ValueError("text must contain at most 2000 characters")
     if profile.name == "small_30x20" and len(text) > 300:
         raise ValueError("text must contain at most 300 characters for small_30x20")
-    if not 1 <= copies <= 20:
-        raise ValueError("copies must be between 1 and 20")
     if not 10 <= font_size <= 96:
         raise ValueError("font_size must be between 10 and 96")
     if align not in {"left", "center", "right"}:
@@ -964,14 +1331,19 @@ def parse_text_request():
 def parse_file_request():
     body = get_request_data()
     profile = get_profile(body.get("profile"))
-    copies = int(body.get("copies", 1))
+    copies = parse_copies(body)
     fit = str(body.get("fit", "contain")).strip().lower()
-    invert_image = bool_param(body.get("invert"), False)
+    # BMS ERP sends invert_image, the add-on form sends invert.
+    invert_image = bool_param(body.get("invert", body.get("invert_image")), False)
     full_bleed = bool_param(body.get("full_bleed"), False)
     threshold = int(body.get("threshold", 180))
+    # mode=photo dithers halftones; the default "text" mode uses a sharp threshold.
+    mode = str(body.get("mode", "text")).strip().lower() or "text"
+    if bool_param(body.get("dither"), False):
+        mode = "photo"
 
-    if not 1 <= copies <= 20:
-        raise ValueError("copies must be between 1 and 20")
+    if mode not in {"text", "photo"}:
+        raise ValueError("mode must be text or photo")
     if fit not in {"contain", "cover", "stretch"}:
         raise ValueError("fit must be contain, cover, or stretch")
     if not 1 <= threshold <= 254:
@@ -998,17 +1370,24 @@ def parse_file_request():
     if len(data) > 8 * 1024 * 1024:
         raise ValueError("file must be at most 8 MB")
 
-    return data, filename, content_type, profile, copies, fit, invert_image, full_bleed, threshold
+    return (
+        data,
+        filename,
+        content_type,
+        profile,
+        copies,
+        fit,
+        invert_image,
+        full_bleed,
+        threshold,
+        mode == "photo",
+    )
 
 
 def parse_template_request():
     body = get_request_data()
     template_id = str(body.get("template", body.get("template_id", ""))).strip()
-    copies = int(body.get("copies", 1))
-
-    if not 1 <= copies <= 20:
-        raise ValueError("copies must be between 1 and 20")
-
+    copies = parse_copies(body)
     template_id, template = get_builtin_template(template_id)
     return template_id, template, copies
 
@@ -1072,11 +1451,9 @@ def normalize_relay(relay, index):
 
 def parse_relay_request():
     body = get_request_data()
-    copies = int(body.get("copies", 1))
+    copies = parse_copies(body)
     relays = body.get("relays", [])
 
-    if not 1 <= copies <= 20:
-        raise ValueError("copies must be between 1 and 20")
     if not isinstance(relays, list):
         raise ValueError("relays must be a list")
     if not 1 <= len(relays) <= 3:
@@ -1137,7 +1514,7 @@ def index():
       </select>
     </label>
     <label>Copies:
-      <input name="copies" type="number" value="1" min="1" max="20">
+      <input name="copies" type="number" value="1" min="1" max="200">
     </label>
     <label>Speed:
       <input name="speed" type="number" value="2" min="1" max="6" step="0.5">
@@ -1166,6 +1543,12 @@ def index():
       </select>
     </label>
     <label><input type="checkbox" name="full_bleed" value="true"> Full bleed</label>
+    <label>Mode:
+      <select name="mode">
+        <option value="text" selected>text / logo (sharp)</option>
+        <option value="photo">photo (dithered)</option>
+      </select>
+    </label>
     <p><input type="file" name="file" required></p>
     <p><button type="submit">Preview</button></p>
   </form>
@@ -1185,8 +1568,14 @@ def index():
       </select>
     </label>
     <label><input type="checkbox" name="full_bleed" value="true"> Full bleed</label>
+    <label>Mode:
+      <select name="mode">
+        <option value="text" selected>text / logo (sharp)</option>
+        <option value="photo">photo (dithered)</option>
+      </select>
+    </label>
     <label>Copies:
-      <input name="copies" type="number" value="1" min="1" max="20">
+      <input name="copies" type="number" value="1" min="1" max="200">
     </label>
     <label>Speed:
       <input name="speed" type="number" value="2" min="1" max="6" step="0.5">
@@ -1235,9 +1624,28 @@ def health():
             "batch_printing": {
                 "pause_every": DEFAULT_PAUSE_EVERY,
                 "pause_seconds": DEFAULT_PAUSE_SECONDS,
+                "max_copies": MAX_COPIES,
+                "queued_jobs": job_queue.qsize(),
+                "status_readable": status_supported,
             },
         }
     )
+
+
+@app.get("/jobs")
+def list_jobs():
+    with jobs_lock:
+        items = sorted(jobs.values(), key=lambda item: item.created, reverse=True)
+    return jsonify({"jobs": [item.as_dict() for item in items[:20]]})
+
+
+@app.get("/jobs/<job_id>")
+def get_job(job_id):
+    with jobs_lock:
+        job = jobs.get(job_id)
+    if job is None:
+        return jsonify({"error": "job not found"}), 404
+    return jsonify(job.as_dict())
 
 
 @app.get("/templates")
@@ -1306,6 +1714,7 @@ def preview_file():
             invert_image,
             full_bleed,
             threshold,
+            photo,
         ) = parse_file_request()
         return png_response(
             make_file_label(
@@ -1317,6 +1726,7 @@ def preview_file():
                 invert_image,
                 full_bleed,
                 threshold,
+                photo,
             )
         )
     except (TypeError, ValueError, subprocess.CalledProcessError) as error:
@@ -1353,13 +1763,14 @@ def print_label():
         text, qr_payload, copies = parse_qr_request()
         profile = PROFILES["small_30x20"]
         speed, pause_every, pause_seconds = parse_print_controls(profile)
-        send_print_job(
+        job = send_print_job(
             make_small_qr_label(text, qr_payload),
             profile,
             copies,
             speed,
             pause_every,
             pause_seconds,
+            kind="qr",
         )
         return jsonify(
             {
@@ -1371,6 +1782,7 @@ def print_label():
                 "speed": speed,
                 "pause_every": pause_every,
                 "pause_seconds": pause_seconds,
+                **job.as_dict(),
             }
         )
     except (TypeError, ValueError) as error:
@@ -1386,13 +1798,14 @@ def print_text():
     try:
         text, copies, font_size, align, profile = parse_text_request()
         speed, pause_every, pause_seconds = parse_print_controls(profile)
-        send_print_job(
+        job = send_print_job(
             make_text_label(text, profile, font_size, align),
             profile,
             copies,
             speed,
             pause_every,
             pause_seconds,
+            kind="text",
         )
         return jsonify(
             {
@@ -1405,6 +1818,7 @@ def print_text():
                 "speed": speed,
                 "pause_every": pause_every,
                 "pause_seconds": pause_seconds,
+                **job.as_dict(),
             }
         )
     except (TypeError, ValueError) as error:
@@ -1428,9 +1842,10 @@ def print_file():
             invert_image,
             full_bleed,
             threshold,
+            photo,
         ) = parse_file_request()
         speed, pause_every, pause_seconds = parse_print_controls(profile)
-        send_print_job(
+        job = send_print_job(
             make_file_label(
                 data,
                 filename,
@@ -1440,12 +1855,14 @@ def print_file():
                 invert_image,
                 full_bleed,
                 threshold,
+                photo,
             ),
             profile,
             copies,
             speed,
             pause_every,
             pause_seconds,
+            kind="file",
         )
         return jsonify(
             {
@@ -1457,9 +1874,11 @@ def print_file():
                 "invert": invert_image,
                 "full_bleed": full_bleed,
                 "threshold": threshold,
+                "mode": "photo" if photo else "text",
                 "speed": speed,
                 "pause_every": pause_every,
                 "pause_seconds": pause_seconds,
+                **job.as_dict(),
             }
         )
     except (TypeError, ValueError, subprocess.CalledProcessError) as error:
@@ -1476,13 +1895,14 @@ def print_template():
         template_id, template, copies = parse_template_request()
         profile = PROFILES["large_60x100"]
         speed, pause_every, pause_seconds = parse_print_controls(profile)
-        send_print_job(
+        job = send_print_job(
             make_builtin_template_label(template_id),
             profile,
             copies,
             speed,
             pause_every,
             pause_seconds,
+            kind="template",
         )
         return jsonify(
             {
@@ -1494,6 +1914,7 @@ def print_template():
                 "speed": speed,
                 "pause_every": pause_every,
                 "pause_seconds": pause_seconds,
+                **job.as_dict(),
             }
         )
     except (TypeError, ValueError) as error:
@@ -1510,13 +1931,14 @@ def print_relay():
         relays, copies = parse_relay_request()
         profile = PROFILES["large_60x100"]
         speed, pause_every, pause_seconds = parse_print_controls(profile)
-        send_print_job(
+        job = send_print_job(
             make_relay_label(relays),
             profile,
             copies,
             speed,
             pause_every,
             pause_seconds,
+            kind="relay",
         )
         return jsonify(
             {
@@ -1527,6 +1949,7 @@ def print_relay():
                 "speed": speed,
                 "pause_every": pause_every,
                 "pause_seconds": pause_seconds,
+                **job.as_dict(),
             }
         )
     except (TypeError, ValueError) as error:

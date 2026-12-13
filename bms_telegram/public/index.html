@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>BMS Telegram</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap">
+  <link rel="stylesheet" href="style.css">
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <header class="top">
+    <div class="brand"><span class="logo" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg></span>BMS Telegram</div>
+    <span class="ver">дополнение 0.1.0</span>
+  </header>
+  <main class="wrap" id="view" aria-live="polite"><div class="sub">Загрузка…</div></main>
+  <div class="sloy" id="dialog" hidden>
+    <div class="okno" role="dialog" aria-modal="true" aria-labelledby="dlgTitle">
+      <h2 id="dlgTitle">Отключить Telegram?</h2>
+      <p>Сеанс «BMS Telegram» завершится в Telegram и удалится с диска дополнения. BMS ERP перестанет отправлять сообщения, запланированные напоминания не уйдут.</p>
+      <p>Подключить снова — войти заново: номер и код.</p>
+      <div class="okno-f"><button type="button" class="btn" id="dlgCancel">Отмена</button><button type="button" class="btn danger" id="dlgOk">Отключить</button></div>
+    </div>
+  </div>
+</body>
+</html>

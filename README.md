@@ -1,9 +1,10 @@
 # BMS Home Assistant Apps
 
-This repository contains three independent Home Assistant apps:
+This repository contains four independent Home Assistant apps:
 
 - **Xprinter Label** prints labels on the USB Xprinter XP-365B. See [printer integration](INTEGRATION_RU.md).
 - **Mail Code Inbox** creates email addresses on `bmssmart.uz`, receives verification emails and exposes a server-side API for BMS ERP. The [Russian PDF guide](output/pdf/Mail_Code_Inbox_guide_RU.pdf) now covers delivery without a public IP; see also [mail integration details](MAIL_INTEGRATION_RU.md).
+- **BMS Telegram** sends meeting confirmations and reminders to clients from the company's own Telegram account (not a bot) on request of BMS ERP. The session stays only on the app's disk. See [bms_telegram/DOCS.md](bms_telegram/DOCS.md).
 - **BMS Plan Editor** edits building plans, electrical installation points and coverage maps. Its application code remains in the separate private `optomtr/bms-planspec` repository. Configure a read-only GitHub token and the ERP signing secret in the app settings. Updates are fetched on restart; projects and bug reports remain in persistent storage. See setup below.
 
 ## Xprinter Label
@@ -23,7 +24,7 @@ The printer is selected by its stable USB ID:
    https://github.com/optomtr/xprinter-homeassistant-addon
    ```
 
-4. Install **Xprinter Label**, **Mail Code Inbox** and/or **BMS Plan Editor** from the same repository. Existing installations can reload the app store to see the new editor.
+4. Install **Xprinter Label**, **Mail Code Inbox**, **BMS Telegram** and/or **BMS Plan Editor** from the same repository. Existing installations can reload the app store to see the new editor.
 5. For Mail Code Inbox, set its admin password and ERP API key in the app configuration, then enable automatic updates in its app details. To receive mail without a public IP, configure the optional relay key and follow the [mail setup](MAIL_INTEGRATION_RU.md).
 6. For Xprinter Label, start the app and open `http://HOME_ASSISTANT_IP:8099/health` to verify `printer_connected` is `true`.
 7. For BMS Plan Editor, configure `github_token` with read-only Contents access to `optomtr/bms-planspec` and a `plan_editor_secret` of at least 32 characters. Start it, then open `http://HOME_ASSISTANT_IP:4174/`. The first start downloads and builds the editor, so allow several minutes. Check `/api/health` after the build. For ERP-linked storage, open the editor through the ERP's signed launch link, not directly through Home Assistant.

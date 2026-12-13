@@ -1,0 +1,12 @@
+configuration:
+  api_id:
+    name: api_id приложения Telegram
+    description: Число с my.telegram.org → API development tools
+  api_hash:
+    name: api_hash приложения Telegram
+    description: Строка с той же страницы my.telegram.org
+  api_key:
+    name: Ключ API для ERP
+    description: Отдельный секретный ключ не короче 24 символов; тот же ключ вписывается в BMS ERP
+network:
+  3000/TCP: API для BMS ERP

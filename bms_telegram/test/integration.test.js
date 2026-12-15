@@ -4,72 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { startApp } from "../app.js";
-
-const API_KEY = "local-erp-api-key-at-least-24-chars";
-const SESSION = "SESSION-STRING-VERY-SECRET-1234567890";
-const ME = { id: "1", accessHash: "11", name: "BMS Smart", username: "bms_smart", phone: "998901234507" };
-const err = (code, extra = {}) => Object.assign(new Error(code), { code, ...extra });
-
-function fakeState() {
-  return {
-    created: [], sends: [], logouts: 0, mid: 100, readMax: 0, twoFa: false, revoked: false, sendErrors: [],
-    contacts: [
-      { id: "501", accessHash: "5001", name: "Бахтиёр Ю.", username: "bahtiyor_yu", phone: "998974102233" },
-      { id: "502", accessHash: "5002", name: "Бахтиёр Каримов", username: "bkarimov", phone: "998901112233" },
-      ...[1, 2, 3, 4, 5, 6].map((i) => ({ id: String(600 + i), accessHash: String(6000 + i), name: `Новый ${i}`, username: "", phone: `99890000000${i}` })),
-    ],
-    dialogs: [{ id: "502", accessHash: "5002", name: "Бахтиёр Каримов", username: "bkarimov", phone: "", lastAt: 1 }, { id: "501", accessHash: "5001", name: "Бахтиёр Ю.", username: "bahtiyor_yu", phone: "", lastAt: 2 }],
-    importable: { "+998935550000": { id: "777", accessHash: "7007", name: "Импорт", username: "", phone: "998935550000" } },
-  };
-}
-
-function fakeTelegram(state) {
-  return ({ session }) => {
-    state.created.push(session);
-    return {
-      connect: async () => { if (session && state.revoked) throw err("NOT_AUTHORIZED"); },
-      sendCode: async (phone) => { if (phone === "+999999999") throw err("PHONE_INVALID"); return { phoneCodeHash: "hash" }; },
-      signIn: async (phone, code) => { if (code !== "12345") throw err("PHONE_CODE_INVALID"); if (state.twoFa) throw err("PASSWORD_NEEDED"); return ME; },
-      checkPassword: async (pw) => { if (pw !== "cloud-pass") throw err("PASSWORD_INVALID"); return ME; },
-      exportSession: () => SESSION,
-      me: async () => ME,
-      contacts: async () => state.contacts,
-      search: async () => [],
-      dialogs: async () => state.dialogs,
-      importContact: async (phone) => state.importable[phone] || null,
-      send: async (ref, text) => {
-        state.sends.push({ ref, text });
-        const fail = state.sendErrors.shift();
-        if (fail) throw fail;
-        return { messageId: ++state.mid, date: 0 };
-      },
-      readOutboxMax: async () => state.readMax,
-      logOut: async () => { state.logouts++; },
-      disconnect: () => {},
-    };
-  };
-}
-
-async function start(t, { folder = mkdtempSync(join(tmpdir(), "bms-tg-")), state = fakeState(), clock = { t: Date.parse("2026-12-13T10:00:00+05:00"), slept: [] }, keep = false } = {}) {
-  const app = await startApp({
-    dataDir: folder, apiKey: API_KEY, apiId: 12345, apiHash: "0123456789abcdef0123",
-    httpPort: 0, ingressPort: 0, ingressProxy: "127.0.0.1",
-    telegramFactory: fakeTelegram(state), now: () => clock.t, sleep: async (ms) => { clock.slept.push(ms); clock.t += ms; },
-  });
-  t.after(async () => { await app.close().catch(() => {}); if (!keep) rmSync(folder, { recursive: true, force: true }); });
-  const base = `http://127.0.0.1:${app.httpAddress.port}`;
-  const ing = `http://127.0.0.1:${app.ingressAddress.port}`;
-  const call = async (url, opts = {}) => { const r = await fetch(url, opts); return { status: r.status, body: await r.json() }; };
-  const api = (path, body, key = API_KEY) => call(base + path, body === undefined ? { headers: { "X-API-Key": key } }
-    : { method: "POST", headers: { "X-API-Key": key, "Content-Type": "application/json" }, body: JSON.stringify(body) });
-  const ui = (path, body) => call(ing + path, body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-  const login = async () => {
-    assert.equal((await ui("/ui/login/phone", { phone: "+998 90 123-45-07" })).body.stage, "code");
-    return ui("/ui/login/code", { code: "12345" });
-  };
-  const peers = async (phone = "", q = "") => (await api(`/api/erp/contacts?phone=${encodeURIComponent(phone)}&q=${encodeURIComponent(q)}`)).body.items;
-  return { app, folder, state, clock, api, ui, login, peers };
-}
+import { API_KEY, SESSION, err, fakeState, fakeTelegram, start } from "../test-support/harness.js";
 
 test("API needs the key; health does not; ingress only for the proxy", async (t) => {
   const s = await start(t);

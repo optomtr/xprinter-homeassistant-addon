@@ -30,9 +30,20 @@
 
 После входа страница показывает аккаунт, сколько ещё можно отправить в этот час и последние отправки. В Telegram → Настройки → Устройства появится сеанс «BMS Telegram».
 
+## Переписка с клиентами
+
+BMS ERP показывает чат с клиентом в карточке лида. Аккаунт живой, поэтому правило строгое:
+
+- ERP получает переписку **только с теми людьми, которых сама связала с лидом** («отслеживаемые чаты»). Их число видно на странице дополнения.
+- Сообщения остальных людей не сохраняются, не передаются и не попадают в журнал дополнения. Группы, каналы, боты, «Избранное» и служебный чат Telegram (туда приходят коды входа) отслеживать нельзя.
+- При поиске контакта ERP видит, как и раньше, имя, @имя и скрытый номер до 20 подходящих людей — без переписки.
+- Новые сообщения отслеживаемых чатов хранятся в базе дополнения 30 дней; эта база входит в резервную копию Home Assistant. Более старая история каждый раз берётся из Telegram и не сохраняется.
+- Просмотр истории в ERP не отмечает сообщения прочитанными — это делает только отдельный запрос ERP.
+- Снятие с отслеживания стирает сохранённое по этому чату, «Отключить» — по всем.
+
 ## 4. Отключить
 
-Кнопка **«Отключить»** внизу страницы: сеанс завершается в Telegram, файлы сеанса удаляются, BMS ERP перестаёт отправлять. Если доступа к HA нет — завершите сеанс «BMS Telegram» в Telegram → Настройки → Устройства: дополнение увидит это при следующей попытке и отключится само.
+Кнопка **«Отключить»** внизу страницы: сеанс завершается в Telegram, файлы сеанса и сохранённая переписка удаляются, BMS ERP перестаёт отправлять. Если доступа к HA нет — завершите сеанс «BMS Telegram» в Telegram → Настройки → Устройства: дополнение увидит это при следующей попытке и отключится само.
 
 ## Защита от блокировки
 
@@ -47,9 +58,18 @@
 Порт `3000/tcp` опубликован на хосте как **`3011`**. ERP обращается к `http://172.30.32.1:3011` (или `http://homeassistant.local:3011`) с заголовком `X-API-Key`. Ключ в браузер не передаётся. Страница входа на этом порту не открывается — только через Home Assistant.
 
 - `GET /api/health` — без ключа, `{ok:true}`.
-- `GET /api/erp/status` — `connected`, `account` (имя, @username, номер замаскирован), `limits` (`hourUsed`, `hourMax`, `newToday`, `newMax`), `floodUntil`, `apiConfigured`, `version`.
-- `GET /api/erp/contacts?q=&phone=` — до 20 человек из контактов, переписок и поиска Telegram; совпадение по номеру (последние 9 цифр) — первым, `match: phone|username|name`. Вместо id Telegram — подписанный токен `peer`, он гаснет после «Отключить».
+- `GET /api/erp/status` — `connected`, `account` (имя, @username, номер замаскирован), `limits` (`hourUsed`, `hourMax`, `newToday`, `newMax`), `floodUntil`, `apiConfigured`, `version`, `chatApi: 1`, `watched` (сколько чатов отслеживается).
+- `GET /api/erp/contacts?q=&phone=` — до 20 человек из контактов, переписок и поиска Telegram; совпадение по номеру (последние 9 цифр) — первым, `match: phone|username|name`. Вместо id Telegram — подписанный токен `peer`, он гаснет после «Отключить». `chat` — постоянный ключ собеседника (не меняется при смене имени; после «Отключить» — новый).
 - `POST /api/erp/contacts/import` `{phone, name}` — добавить номер в контакты аккаунта; `404 not_on_telegram`, `429 new_limit`.
-- `POST /api/erp/send` `{peer, text, key, meta:{leadId, by, kind}}` — одно сообщение (1–1000 знаков); `key` обязателен, тот же `key` возвращает прежнюю запись. Отказы: `409 not_connected`, `429 rate_limited|flood_wait|new_limit` (`retryAt`), `422 peer_invalid`, `403 privacy`, `400 bad_request|text_too_long`, `502 telegram_failed`.
+- `POST /api/erp/send` `{peer, text, key, meta:{leadId, by, kind}}` — одно сообщение (1–1000 знаков); `key` обязателен, тот же `key` возвращает прежнюю запись. В ответе `messageId` и `chat`. Отказы: `409 not_connected`, `429 rate_limited|flood_wait|new_limit` (`retryAt`), `422 peer_invalid`, `403 privacy`, `400 bad_request|text_too_long`, `502 telegram_failed`.
 - `GET /api/erp/messages/ID` — статус `sent|read|failed`, `readAt`.
 - `GET /api/erp/messages?limit=20&before=ID` — журнал (хранится 90 дней).
+
+Чат (общие отказы: `409 not_connected`, `404 chat_not_watched`, `429 flood_wait` с `retryAt`, `502 telegram_failed`):
+
+- `POST /api/erp/chat/watch` `{peer}` → `{chat, name, username}` — отслеживать; повтор безопасен. Бот, «Избранное», служебный чат или чужой токен — `422 peer_invalid`.
+- `POST /api/erp/chat/unwatch` `{chat}` → `{ok:true}` — перестать и стереть сохранённое; повтор безопасен.
+- `GET /api/erp/chat/history?chat=&limit=30&before=ID` → `{name, username, items:[{id, out, text, at, media, file}], hasMore, unread, readOutboxTo}` — новые последними, `limit` до 100. `file` (`{name, size}`) есть только у того, что можно скачать.
+- `GET /api/erp/chat/media?chat=&id=` — байты; `404 media_not_found`, `413 media_too_large` (больше 20 МБ). Картинки, звук и видео — `inline`, остальное — `attachment`.
+- `POST /api/erp/chat/read` `{chat, upTo}` → `{ok:true}` — отметить прочитанным в Telegram.
+- `GET /api/erp/chat/events?after=SEQ&limit=100` → `{items:[{seq, chat, kind, id, text, at, media}], last}` — `in` написал человек, `out` написали из Telegram руками (отправленное через `/send` сюда не попадает), `read` человек прочитал до `id`. `last` — значение `after` для следующего запроса.

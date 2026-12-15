@@ -1,18 +1,12 @@
 // The account: login, contact search, sending with limits. Telegram itself is behind telegramFactory (tg.js).
 import { kv as kvStore, sessionFiles, signPeer, verifyPeer } from "./store.js";
+import { ApiError, mapTelegramError } from "./errors.js";
+import { createChats } from "./chat.js";
 
+export const VERSION = "0.2.0";
 export const LIMITS = { hourMax: 20, gapMs: 3000, newMax: 5, floodRetryMaxS: 10, textMax: 1000 };
 const HOUR = 3_600_000;
 const RETENTION = 90 * 86_400_000;
-
-export class ApiError extends Error {
-  constructor(status, code, extra = {}) {
-    super(code);
-    this.status = status;
-    this.code = code;
-    this.extra = extra;
-  }
-}
 
 const digits = (value) => String(value || "").replace(/\D/gu, "");
 const tail9 = (value) => digits(value).slice(-9);
@@ -31,6 +25,7 @@ export function createService({ db, dataDir, apiId, apiHash, telegramFactory, no
   const files = sessionFiles(dataDir);
   const apiConfigured = Number.isSafeInteger(Number(apiId)) && Number(apiId) > 0 && typeof apiHash === "string" && apiHash.length >= 16;
   let tg = null;            // connected client for the saved session
+  let connecting = null;    // one session — one connection, however many requests arrive at once
   let login = null;         // { tg, phone, phoneCodeHash, stage }
   let cache = { contacts: null, contactsAt: 0, dialogs: null, dialogsAt: 0 };
   let queue = Promise.resolve();
@@ -56,13 +51,21 @@ export function createService({ db, dataDir, apiId, apiHash, telegramFactory, no
 
   async function client() {
     if (!connected()) throw new ApiError(409, "not_connected");
-    if (!tg) {
-      const session = files.load();
-      if (!session) { disconnectLocal(); throw new ApiError(409, "not_connected"); }
-      const next = telegramFactory({ apiId, apiHash, session });
-      await guard(() => next.connect());
-      tg = next;
-    }
+    if (tg && !tg.alive()) { tg.disconnect(); tg = null; }     // the library gave up reconnecting
+    if (tg) return tg;
+    connecting ??= open().finally(() => { connecting = null; });
+    return connecting;
+  }
+
+  async function open() {
+    const session = files.load();
+    if (!session) { disconnectLocal(); throw new ApiError(409, "not_connected"); }
+    const next = telegramFactory({ apiId, apiHash, session });
+    next.listen(chats.handlers(() => tg === next));
+    try { await guard(() => next.connect()); } catch (error) { next.disconnect(); throw error; }
+    if (!connected()) { next.disconnect(); throw new ApiError(409, "not_connected"); }    // «Отключить» was pressed meanwhile
+    tg = next;
+    chats.soon();
     return tg;
   }
 
@@ -71,6 +74,7 @@ export function createService({ db, dataDir, apiId, apiHash, telegramFactory, no
     tg = null;
     files.wipe();
     kv.del("account");
+    chats.wipe();
     cache = { contacts: null, contactsAt: 0, dialogs: null, dialogsAt: 0 };
   }
 
@@ -83,6 +87,8 @@ export function createService({ db, dataDir, apiId, apiHash, telegramFactory, no
       throw error;
     }
   }
+
+  const chats = createChats({ db, kv, files, client, guard, connected, now, sleep });
 
   function floodUntil() {
     const until = kv.get("floodUntil");
@@ -99,7 +105,7 @@ export function createService({ db, dataDir, apiId, apiHash, telegramFactory, no
     return {
       connected: connected(), apiConfigured,
       account: a && connected() ? { name: a.name, username: a.username, phoneMasked: maskPhone(a.phone) } : null,
-      limits: limits(), floodUntil: floodUntil(), version: "0.1.0",
+      limits: limits(), floodUntil: floodUntil(), version: VERSION, chatApi: 1, watched: chats.count(),
     };
   }
 
@@ -132,7 +138,9 @@ export function createService({ db, dataDir, apiId, apiHash, telegramFactory, no
     const me = user || (await login.tg.me());
     files.save(login.tg.exportSession());
     kv.set("account", { name: me?.name || "", username: me?.username || "", phone: me?.phone || login.phone, since: now() });
-    tg = login.tg;
+    const next = login.tg;
+    next.listen(chats.handlers(() => tg === next));
+    tg = next;
     login = null;
     return { stage: "connected" };
   }
@@ -186,7 +194,7 @@ export function createService({ db, dataDir, apiId, apiHash, telegramFactory, no
   function item(peer, flags, match) {
     return {
       peer: signPeer(files.peerKey(), peer), name: peer.name || "", username: peer.username || "", phoneMasked: maskPhone(peer.phone),
-      inContacts: !!flags.inContacts, hasChat: !!flags.hasChat, lastAt: flags.lastAt || null, match,
+      inContacts: !!flags.inContacts, hasChat: !!flags.hasChat, lastAt: flags.lastAt || null, match, chat: chats.chatKey(peer.id),
     };
   }
 
@@ -224,7 +232,7 @@ export function createService({ db, dataDir, apiId, apiHash, telegramFactory, no
     if (d.length < 9 || d.length > 15) throw new ApiError(400, "bad_request");
     if (limits().newToday >= LIMITS.newMax) throw new ApiError(429, "new_limit");
     const [first, ...rest] = String(name || "").trim().slice(0, 64).split(/\s+/u);
-    const user = await guard(() => c.importContact(`+${d}`, first || `+${d}`, rest.join(" "))).catch((e) => { throw mapSendError(e); });
+    const user = await guard(() => c.importContact(`+${d}`, first || `+${d}`, rest.join(" "))).catch((e) => { throw mapTelegramError(e); });
     if (!user) throw new ApiError(404, "not_on_telegram");
     q.addNew.run(tashkentDay(now()), user.id);
     cache.contacts = null;
@@ -232,13 +240,6 @@ export function createService({ db, dataDir, apiId, apiHash, telegramFactory, no
   }
 
   // ── Sending: one message to one person, strictly one at a time ──
-  function mapSendError(error) {
-    if (error instanceof ApiError) return error;
-    if (error?.code === "PRIVACY") return new ApiError(403, "privacy");
-    if (error?.code === "PEER_INVALID") return new ApiError(422, "peer_invalid");
-    return new ApiError(502, "telegram_failed");
-  }
-
   function publicRow(row) {
     return row && {
       id: row.id, status: row.status, sentAt: row.sent_at, readAt: row.read_at || null, messageId: row.message_id,
@@ -247,7 +248,7 @@ export function createService({ db, dataDir, apiId, apiHash, telegramFactory, no
   }
 
   function send(body) {
-    const run = queue.then(() => sendNow(body));
+    const run = queue.then(() => sendNow(body)).finally(chats.sendFinished);
     queue = run.catch(() => {});
     return run;
   }
@@ -260,7 +261,7 @@ export function createService({ db, dataDir, apiId, apiHash, telegramFactory, no
     if (!text) throw new ApiError(400, "bad_request");
     if (text.length > LIMITS.textMax) throw new ApiError(400, "text_too_long");
     const prev = q.byKey.get(key);
-    if (prev) return { ...publicRow(prev), repeated: true };
+    if (prev) return { ...publicRow(prev), chat: prev.peer_id && chats.chatKey(prev.peer_id), repeated: true };
     const base = { key, text, lead_id: meta.leadId == null ? null : String(meta.leadId).slice(0, 100), by_user: meta.by == null ? null : String(meta.by).slice(0, 100),
       kind: meta.kind == null ? null : String(meta.kind).slice(0, 40), peer_id: null, peer_hash: null, peer_name: "", message_id: null, sent_at: null };
     const fail = (error) => {
@@ -289,6 +290,7 @@ export function createService({ db, dataDir, apiId, apiHash, telegramFactory, no
     const wait = (kv.get("lastSendAt") || 0) + LIMITS.gapMs - now();
     if (wait > 0) await sleep(wait);
     const ref = { id: base.peer_id, accessHash: base.peer_hash };
+    chats.sendStarted(ref.id);
     let result;
     for (let attempt = 0; ; attempt++) {
       try {
@@ -301,7 +303,7 @@ export function createService({ db, dataDir, apiId, apiHash, telegramFactory, no
           kv.set("floodUntil", until);
           throw fail(new ApiError(429, "flood_wait", { retryAt: until }));
         }
-        throw fail(mapSendError(error));
+        throw fail(mapTelegramError(error));
       }
     }
     const at = now();
@@ -309,7 +311,7 @@ export function createService({ db, dataDir, apiId, apiHash, telegramFactory, no
     if (isNew) q.addNew.run(day, base.peer_id);
     cache.dialogs = null;
     const info = q.insert.run({ ...base, status: "sent", error: null, message_id: result.messageId, created_at: at, sent_at: at });
-    return publicRow(q.get.get(info.lastInsertRowid));
+    return { ...publicRow(q.get.get(info.lastInsertRowid)), chat: chats.chatKey(base.peer_id) };
   }
 
   async function message(id) {
@@ -338,10 +340,11 @@ export function createService({ db, dataDir, apiId, apiHash, telegramFactory, no
   }
 
   function cleanup() {
+    chats.cleanup();
     db.prepare("DELETE FROM messages WHERE created_at < ?").run(now() - RETENTION);
     db.prepare("DELETE FROM new_peers WHERE day < ?").run(tashkentDay(now() - 2 * 86_400_000));
   }
 
-  return { status, loginStage, loginPhone, loginCode, loginPassword, logout, searchContacts, importContact, send, message, messages, summary, cleanup,
-    close: () => { login?.tg?.disconnect?.(); tg?.disconnect?.(); } };
+  return { status, loginStage, loginPhone, loginCode, loginPassword, logout, searchContacts, importContact, send, message, messages, summary, cleanup, chats,
+    close: () => { chats.close(); login?.tg?.disconnect?.(); tg?.disconnect?.(); } };
 }

@@ -105,7 +105,9 @@
       </div>
       <div class="blok"><div class="blok-h"><h2>Аккаунт</h2></div>
         <div class="akk"><span class="ava">${esc((a.name || "?").trim().charAt(0).toUpperCase())}</span><div><div class="nm">${esc(a.name || "—")}</div><div class="sub">${esc([a.username && "@" + a.username, a.phoneMasked].filter(Boolean).join(" · "))}</div></div></div>
-        <div class="kz"><span>Сеанс на диске</span><b>зашифрован · не входит в резервные копии HA</b><span>Сообщения хранятся</span><b>90 дней</b></div></div>
+        <div class="kz"><span>Сеанс на диске</span><b>зашифрован · не входит в резервные копии HA</b><span>Журнал отправок хранится</span><b>90 дней</b></div></div>
+      <div class="blok"><div class="blok-h"><h2>Отслеживается чатов: ${Number(s.watched) || 0}</h2></div>
+        <div class="sub">BMS ERP видит переписку только с теми людьми, которых сама связала с лидом. Остальные чаты, группы и каналы дополнение не сохраняет и в ERP не передаёт. Новые сообщения этих чатов хранятся здесь 30 дней.</div></div>
       <div class="blok"><div class="blok-h"><h2>Последние отправки</h2></div>${list.items.length ? list.items.map(row).join("") : '<div class="pusto">Отправок ещё не было — их делает BMS ERP из карточки лида</div>'}</div>
       <div class="blok"><div class="blok-h"><h2>Защита от блокировки</h2></div><div class="sub">Не больше 20 сообщений в час и 3 с между ними · не больше 5 новых собеседников в сутки · одно сообщение — одному человеку, рассылок нет · если Telegram просит подождать — ждём сколько сказано.</div></div>
       <div class="blok danger-z"><div class="blok-h"><div><h2>Отключить Telegram</h2><div class="sub">сеанс завершится в Telegram и удалится с диска дополнения</div></div><button type="button" class="btn danger" id="off">Отключить</button></div></div>`;

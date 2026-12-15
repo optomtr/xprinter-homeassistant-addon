@@ -1,5 +1,5 @@
 name: BMS Telegram
-version: "0.1.0"
+version: "0.2.0"
 slug: bms_telegram
 description: Messages to clients from the company Telegram account for BMS ERP
 arch:

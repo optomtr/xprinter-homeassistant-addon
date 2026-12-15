@@ -1,11 +1,14 @@
 // HTTP: :3000 — API for BMS ERP (X-API-Key); :8099 — Home Assistant ingress page (login, «Отключить»), proxy only.
 import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { openDatabase } from "./store.js";
-import { ApiError, createService } from "./service.js";
+import { createService } from "./service.js";
+import { ApiError } from "./errors.js";
 import { createTelegram } from "./tg.js";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
@@ -71,8 +74,42 @@ export async function startApp(options) {
       if (limit === undefined || before === undefined) return json(res, 400, { error: "bad_request" });
       return json(res, 200, service.messages({ limit, before }));
     }
+    if (path.startsWith("/api/erp/chat/")) return chat(req, res, method, path.slice("/api/erp/chat/".length), url.searchParams);
     const m = /^\/api\/erp\/messages\/(\d+)$/u.exec(path);
     if (method === "GET" && m) return json(res, 200, await service.message(Number(m[1])));
+    return json(res, 404, { error: "not_found" });
+  }
+
+  async function chat(req, res, method, door, params) {
+    const { chats } = service;
+    const bad = () => json(res, 400, { error: "bad_request" });
+    const MAX = Number.MAX_SAFE_INTEGER;
+    const MAX_ID = 2_147_483_647;    // message ids are int32 in Telegram
+    if (method === "POST" && door === "watch") return json(res, 200, await chats.watch((await readJson(req))?.peer));
+    if (method === "POST" && door === "unwatch") return json(res, 200, chats.unwatch((await readJson(req))?.chat));
+    if (method === "POST" && door === "read") {
+      const body = await readJson(req);
+      if (!Number.isSafeInteger(body?.upTo) || body.upTo < 1 || body.upTo > MAX_ID) return bad();
+      return json(res, 200, await chats.markRead(body.chat, body.upTo));
+    }
+    if (method === "GET" && door === "history") {
+      const limit = intParam(params.get("limit"), 1, 100, 30);
+      const before = intParam(params.get("before"), 1, MAX_ID, null);
+      return limit === undefined || before === undefined ? bad() : json(res, 200, await chats.history(params.get("chat"), { limit, before }));
+    }
+    if (method === "GET" && door === "events") {
+      const limit = intParam(params.get("limit"), 1, 500, 100);
+      const after = intParam(params.get("after"), 0, MAX, 0);
+      return limit === undefined || after === undefined ? bad() : json(res, 200, chats.events({ after, limit }));
+    }
+    if (method === "GET" && door === "media") {
+      const id = intParam(params.get("id"), 1, MAX_ID, undefined);
+      if (id === undefined) return bad();
+      const file = await chats.media(params.get("chat"), id);
+      res.writeHead(200, file.headers);
+      // Headers are gone: a break midway can only cut the connection, so the ERP sees an incomplete file, not a short one.
+      return pipeline(Readable.from(file.body, { objectMode: false }), res).catch(() => { res.destroy(); });
+    }
     return json(res, 404, { error: "not_found" });
   }
 
@@ -130,6 +167,7 @@ export async function startApp(options) {
     throw error;
   }
   service.cleanup();
+  service.chats.start();
   const timer = setInterval(() => service.cleanup(), 60 * 60_000);
   timer.unref();
   return {

@@ -9,6 +9,7 @@ import Database from "better-sqlite3";
 export function openDatabase(path) {
   const db = new Database(path);
   db.pragma("journal_mode = WAL");
+  db.pragma("secure_delete = ON");   // a forgotten conversation is overwritten in the file, not only unlinked
   db.exec(`
     CREATE TABLE IF NOT EXISTS messages (
       id INTEGER PRIMARY KEY,
@@ -26,6 +27,21 @@ export function openDatabase(path) {
     CREATE INDEX IF NOT EXISTS messages_sent ON messages(sent_at) WHERE status != 'failed';
     CREATE TABLE IF NOT EXISTS new_peers (day TEXT NOT NULL, peer_id TEXT NOT NULL, PRIMARY KEY(day, peer_id));
     CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+    -- 0.2.0: people the ERP asked to watch, and what happened in those chats (30 days).
+    CREATE TABLE IF NOT EXISTS chats (
+      chat TEXT PRIMARY KEY,            -- HMAC of the Telegram id, the only name of the chat outside
+      peer_id TEXT NOT NULL UNIQUE, peer_hash TEXT NOT NULL,
+      name TEXT NOT NULL DEFAULT '', username TEXT NOT NULL DEFAULT '',
+      seen_id INTEGER NOT NULL DEFAULT 0,   -- everything up to this message id is already in chat_events
+      read_id INTEGER NOT NULL DEFAULT 0,   -- the person has read our messages up to this id
+      watched_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS chat_events (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT,
+      chat TEXT NOT NULL, kind TEXT NOT NULL,   -- in | out | read
+      msg_id INTEGER NOT NULL, text TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL, media TEXT
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS chat_events_once ON chat_events(chat, msg_id) WHERE kind != 'read';
   `);
   return db;
 }
@@ -50,6 +66,10 @@ export function sessionFiles(dataDir) {
     const tmp = `${path}.tmp`;
     writeFileSync(tmp, data, { mode: 0o600 });
     renameSync(tmp, path);
+  }
+  function derive(label) {
+    const key = readKey();
+    return key && key.length === 32 ? Buffer.from(hkdfSync("sha256", key, "bms-telegram", label, 32)) : null;
   }
   return {
     exists: () => existsSync(encPath) && existsSync(keyPath),
@@ -80,11 +100,9 @@ export function sessionFiles(dataDir) {
       rmSync(encPath, { force: true });
       rmSync(keyPath, { force: true });
     },
-    // HMAC key for peer tokens, derived from the session key: disconnecting deletes it, so every token dies.
-    peerKey() {
-      const key = readKey();
-      return key && key.length === 32 ? Buffer.from(hkdfSync("sha256", key, "bms-telegram", "peer-token", 32)) : null;
-    },
+    // HMAC keys for peer tokens and chat names, derived from the session key: disconnecting deletes it, so they all die.
+    peerKey: () => derive("peer-token"),
+    chatKey: () => derive("chat-id"),
   };
 }
 

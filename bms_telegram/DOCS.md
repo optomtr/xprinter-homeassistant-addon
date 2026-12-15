@@ -59,8 +59,8 @@ BMS ERP показывает чат с клиентом в карточке ли
 
 - `GET /api/health` — без ключа, `{ok:true}`.
 - `GET /api/erp/status` — `connected`, `account` (имя, @username, номер замаскирован), `limits` (`hourUsed`, `hourMax`, `newToday`, `newMax`), `floodUntil`, `apiConfigured`, `version`, `chatApi: 1`, `watched` (сколько чатов отслеживается).
-- `GET /api/erp/contacts?q=&phone=` — до 20 человек из контактов, переписок и поиска Telegram; совпадение по номеру (последние 9 цифр) — первым, `match: phone|username|name`. Вместо id Telegram — подписанный токен `peer`, он гаснет после «Отключить». `chat` — постоянный ключ собеседника (не меняется при смене имени; после «Отключить» — новый).
-- `POST /api/erp/contacts/import` `{phone, name}` — добавить номер в контакты аккаунта; `404 not_on_telegram`, `429 new_limit`.
+- `GET /api/erp/contacts?q=&phone=` — до 20 человек из контактов, переписок и поиска Telegram; пустой список — только если Telegram ответил, что такого нет; сбой — `429 flood_wait` (`retryAt`) или `502 telegram_failed`. Если человек уже найден по номеру или точному @имени, сбой поиска не мешает. Совпадение по номеру (последние 9 цифр) — первым, `match: phone|username|name`. Вместо id Telegram — подписанный токен `peer`, он гаснет после «Отключить». `chat` — постоянный ключ собеседника (не меняется при смене имени; после «Отключить» — новый).
+- `POST /api/erp/contacts/import` `{phone, name}` — добавить номер в контакты аккаунта; `404 not_on_telegram`, `429 new_limit|flood_wait`, `502 telegram_failed`.
 - `POST /api/erp/send` `{peer, text, key, meta:{leadId, by, kind}}` — одно сообщение (1–1000 знаков); `key` обязателен, тот же `key` возвращает прежнюю запись. В ответе `messageId` и `chat`. Отказы: `409 not_connected`, `429 rate_limited|flood_wait|new_limit` (`retryAt`), `422 peer_invalid`, `403 privacy`, `400 bad_request|text_too_long`, `502 telegram_failed`.
 - `GET /api/erp/messages/ID` — статус `sent|read|failed`, `readAt`.
 - `GET /api/erp/messages?limit=20&before=ID` — журнал (хранится 90 дней).

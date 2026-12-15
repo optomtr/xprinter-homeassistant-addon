@@ -12,7 +12,7 @@ export const err = (code, extra = {}) => Object.assign(new Error(code), { code, 
 
 export function fakeState() {
   const state = {
-    clients: [], chats: {}, calls: [], readErrors: [], marks: [],
+    clients: [], chats: {}, calls: [], readErrors: [], contactErrors: [], searchErrors: [], importErrors: [], found: [], searches: 0, marks: [],
     created: [], sends: [], logouts: 0, mid: 100, readMax: 0, twoFa: false, revoked: false, sendErrors: [],
     contacts: [
       { id: "501", accessHash: "5001", name: "Бахтиёр Ю.", username: "bahtiyor_yu", phone: "998974102233" },
@@ -72,10 +72,10 @@ export function fakeTelegram(state) {
       checkPassword: async (pw) => { if (pw !== "cloud-pass") throw err("PASSWORD_INVALID"); return ME; },
       exportSession: () => SESSION,
       me: async () => ME,
-      contacts: async () => state.contacts,
-      search: async () => [],
+      contacts: async () => { const fail = state.contactErrors.shift(); if (fail) throw fail; return state.contacts; },
+      search: async () => { state.searches++; const fail = state.searchErrors.shift(); if (fail) throw fail; return state.found; },
       dialogs: async () => state.dialogs,
-      importContact: async (phone) => state.importable[phone] || null,
+      importContact: async (phone) => { const fail = state.importErrors.shift(); if (fail) throw fail; return state.importable[phone] || null; },
       send: async (ref, text) => {
         state.sends.push({ ref, text });
         const fail = state.sendErrors.shift();

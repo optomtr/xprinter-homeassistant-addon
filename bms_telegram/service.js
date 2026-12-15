@@ -3,7 +3,7 @@ import { kv as kvStore, sessionFiles, signPeer, verifyPeer } from "./store.js";
 import { ApiError, mapTelegramError } from "./errors.js";
 import { createChats } from "./chat.js";
 
-export const VERSION = "0.2.0";
+export const VERSION = "0.2.1";
 export const LIMITS = { hourMax: 20, gapMs: 3000, newMax: 5, floodRetryMaxS: 10, textMax: 1000 };
 const HOUR = 3_600_000;
 const RETENTION = 90 * 86_400_000;
@@ -74,6 +74,7 @@ export function createService({ db, dataDir, apiId, apiHash, telegramFactory, no
     tg = null;
     files.wipe();
     kv.del("account");
+    for (const kind of ["chat", "people", "search", "import"]) kv.del(`flood:${kind}`);
     chats.wipe();
     cache = { contacts: null, contactsAt: 0, dialogs: null, dialogsAt: 0 };
   }
@@ -88,7 +89,24 @@ export function createService({ db, dataDir, apiId, apiHash, telegramFactory, no
     }
   }
 
-  const chats = createChats({ db, kv, files, client, guard, connected, now, sleep });
+  // Every question to Telegram except sending. A refusal is said aloud, never shown as «nothing found». Telegram counts
+  // FLOOD_WAIT per method, so each kind of question waits on its own: history does not stop search or sending.
+  async function asking(kind, fn) {
+    const until = kv.get(`flood:${kind}`);
+    if (until && until > now()) throw new ApiError(429, "flood_wait", { retryAt: until });
+    try {
+      return await guard(async () => fn(await client()));
+    } catch (error) {
+      if (error?.code === "FLOOD_WAIT" && !(error instanceof ApiError)) {
+        const retryAt = now() + error.seconds * 1000;
+        kv.set(`flood:${kind}`, retryAt);
+        throw new ApiError(429, "flood_wait", { retryAt });
+      }
+      throw mapTelegramError(error);
+    }
+  }
+
+  const chats = createChats({ db, files, reading: (fn) => asking("chat", fn), connected, now, sleep });
 
   function floodUntil() {
     const until = kv.get("floodUntil");
@@ -199,11 +217,11 @@ export function createService({ db, dataDir, apiId, apiHash, telegramFactory, no
   }
 
   async function searchContacts({ q: query = "", phone = "" }) {
-    const c = await client();
     const text = String(query || "").trim().toLowerCase().replace(/^@/u, "").slice(0, 64);
     const want = tail9(phone);
-    const [contacts, dialogs] = await Promise.all([contactsCached(c), dialogsCached(c)]);
-    const found = text.length >= 2 ? await guard(() => c.search(text)).catch((e) => { if (e instanceof ApiError) throw e; return []; }) : [];
+    const [contacts, dialogs] = await asking("people", (c) => Promise.all([contactsCached(c), dialogsCached(c)]));
+    let searchError = null;
+    const found = text.length >= 2 ? await asking("search", (c) => c.search(text)).catch((e) => { searchError = e; return []; }) : [];
     const people = new Map();
     const add = (p, flags) => {
       const prev = people.get(p.id);
@@ -221,18 +239,21 @@ export function createService({ db, dataDir, apiId, apiHash, telegramFactory, no
       else if (!text && !want && flags.hasChat) match = "name";
       if (match) scored.push({ peer, flags, match });
     }
+    // The ERP sends an SMS when a person is not found, so «not found» must be Telegram's own answer. A failed search is
+    // harmless only when the person asked for is already here: by phone or by the exact @username.
+    if (searchError && !scored.some((s) => s.match === "phone" || s.peer.username?.toLowerCase() === text)) throw searchError;
     const rank = { phone: 0, username: 1, name: 2 };
     scored.sort((a, b) => rank[a.match] - rank[b.match] || (b.flags.lastAt || 0) - (a.flags.lastAt || 0));
     return { items: scored.slice(0, 20).map((s) => item(s.peer, s.flags, s.match)) };
   }
 
   async function importContact({ phone, name }) {
-    const c = await client();
+    if (!connected()) throw new ApiError(409, "not_connected");
     const d = digits(phone);
     if (d.length < 9 || d.length > 15) throw new ApiError(400, "bad_request");
     if (limits().newToday >= LIMITS.newMax) throw new ApiError(429, "new_limit");
     const [first, ...rest] = String(name || "").trim().slice(0, 64).split(/\s+/u);
-    const user = await guard(() => c.importContact(`+${d}`, first || `+${d}`, rest.join(" "))).catch((e) => { throw mapTelegramError(e); });
+    const user = await asking("import", (c) => c.importContact(`+${d}`, first || `+${d}`, rest.join(" ")));
     if (!user) throw new ApiError(404, "not_on_telegram");
     q.addNew.run(tashkentDay(now()), user.id);
     cache.contacts = null;

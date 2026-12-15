@@ -4,7 +4,7 @@
 // on start, after a reconnect and every 5 minutes. Only sync moves `seen_id`, so a gap between live messages is never lost.
 import { createHmac } from "node:crypto";
 import { verifyPeer } from "./store.js";
-import { ApiError, mapTelegramError } from "./errors.js";
+import { ApiError } from "./errors.js";
 
 const DAY = 86_400_000;
 export const CHAT = { syncMs: 5 * 60_000, retryMs: 60_000, reconnectGapMs: 15_000, gapMs: 1000, batch: 100, page: 100, catchUpMax: 500, keepMs: 30 * DAY, mediaMax: 20 * 1024 * 1024 };
@@ -33,8 +33,8 @@ export function mediaHeaders({ name, mime }) {
   };
 }
 
-// `client` gives the one live connection, `guard` turns a dead session into «not connected» and wipes it (service.js).
-export function createChats({ db, kv, files, client, guard, connected, now, sleep }) {
+// `reading(fn)` runs fn on the one live connection and turns every Telegram failure into an ApiError (service.js).
+export function createChats({ db, files, reading, connected, now, sleep }) {
   let timer = null;
   let syncing = null;
   let again = false;        // the connection came back while a sync was running
@@ -69,22 +69,6 @@ export function createChats({ db, kv, files, client, guard, connected, now, slee
   function chatKey(peerId) {
     const key = files.chatKey();
     return key ? createHmac("sha256", key).update(String(peerId)).digest("base64url") : null;
-  }
-
-  // Reading has its own FLOOD_WAIT: Telegram counts it per method, history must not stop sending and the other way round.
-  async function reading(fn) {
-    const until = kv.get("readFloodUntil");
-    if (until && until > now()) throw new ApiError(429, "flood_wait", { retryAt: until });
-    try {
-      return await guard(async () => fn(await client()));
-    } catch (error) {
-      if (error?.code === "FLOOD_WAIT") {
-        const retryAt = now() + error.seconds * 1000;
-        kv.set("readFloodUntil", retryAt);
-        throw new ApiError(429, "flood_wait", { retryAt });
-      }
-      throw mapTelegramError(error);
-    }
   }
 
   function need(chat) {
@@ -255,7 +239,6 @@ export function createChats({ db, kv, files, client, guard, connected, now, slee
 
   function wipe() {
     held = [];
-    kv.del("readFloodUntil");
     db.transaction(() => { db.exec("DELETE FROM chat_events; DELETE FROM chats;"); })();
     scrub();
   }

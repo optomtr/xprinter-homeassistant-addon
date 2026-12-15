@@ -82,7 +82,7 @@ test("watch is idempotent and stable; `chat` is the same in contacts, import and
   assert.deepEqual((await s.api("/api/erp/chat/watch", { peer: s.a.peer })).body, s.w);
   assert.deepEqual((await s.api("/api/erp/chat/watch", { peer: signPeer(sessionFiles(s.folder).peerKey(), { id: A, accessHash: "5001", name: "Другое имя", username: "new" }) })).body.chat, s.chat);
   const st = (await s.api("/api/erp/status")).body;
-  assert.deepEqual([st.chatApi, st.watched, st.version], [1, 1, "0.2.0"]);
+  assert.deepEqual([st.chatApi, st.watched, st.version], [1, 1, VERSION]);
   const sent = (await s.api("/api/erp/send", { peer: s.a.peer, text: "hi", key: "s1" })).body;
   assert.equal(sent.chat, s.chat);
   assert.equal(typeof sent.messageId, "number");

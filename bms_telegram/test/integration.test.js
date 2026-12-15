@@ -195,3 +195,40 @@ test("PRIVACY → 403; NOT_AUTHORIZED → disconnected", async (t) => {
   const failed = (await s.api("/api/erp/messages")).body.items.filter((m) => m.status === "failed").map((m) => m.error);
   assert.deepEqual(failed.sort(), ["not_connected", "privacy"]);
 });
+
+test("a failed search is a refusal, never «not found»; an empty list is Telegram's own answer", async (t) => {
+  const s = await start(t);
+  await s.login();
+  const find = (q, phone = "") => s.api(`/api/erp/contacts?q=${encodeURIComponent(q)}&phone=${encodeURIComponent(phone)}`);
+  assert.deepEqual(await find("nobody_here"), { status: 200, body: { items: [] } });
+  for (const code of ["TELEGRAM_FAILED", "TIMEOUT"]) {
+    s.state.searchErrors.push(err(code));
+    const r = await find("nobody_here");
+    assert.deepEqual([r.status, r.body], [502, { error: "telegram_failed" }]);
+  }
+  s.state.searchErrors.push(err("TELEGRAM_FAILED"));
+  assert.equal((await find("bahtiyor")).status, 502, "somebody similar is not the person asked for");
+  s.state.searchErrors.push(err("FLOOD_WAIT", { seconds: 40 }));
+  const flood = await find("@nobody_here");
+  assert.deepEqual([flood.status, flood.body], [429, { error: "flood_wait", retryAt: s.clock.t + 40_000 }]);
+  const asked = s.state.searches;
+  assert.equal((await find("nobody_here")).status, 429);
+  assert.equal(s.state.searches, asked, "Telegram is not asked while it wants a pause");
+  assert.equal((await find("@Bahtiyor_Yu")).body.items[0].username, "bahtiyor_yu", "the exact person is known without the search");
+  assert.equal((await find("nobody_here", "+998974102233")).body.items[0].match, "phone");
+  assert.equal((await find("", "+998900000000")).status, 200, "looking up a phone does not need the search");
+  assert.equal((await s.api("/api/erp/status")).body.floodUntil, null, "sending is not stopped");
+  s.clock.t += 41_000;
+  assert.deepEqual(await find("nobody_here"), { status: 200, body: { items: [] } });
+});
+
+test("contacts and import: a Telegram failure is 429/502 with a word, not «internal»", async (t) => {
+  const s = await start(t);
+  await s.login();
+  s.state.contactErrors.push(err("TELEGRAM_FAILED"), err("FLOOD_WAIT", { seconds: 20 }));
+  assert.deepEqual((await s.api("/api/erp/contacts?phone=998974102233")).body, { error: "telegram_failed" });
+  assert.deepEqual((await s.api("/api/erp/contacts?phone=998974102233")).body, { error: "flood_wait", retryAt: s.clock.t + 20_000 });
+  s.state.importErrors.push(err("FLOOD_WAIT", { seconds: 20 }));
+  const r = await s.api("/api/erp/contacts/import", { phone: "+998935550000", name: "И" });
+  assert.deepEqual([r.status, r.body], [429, { error: "flood_wait", retryAt: s.clock.t + 20_000 }]);
+});

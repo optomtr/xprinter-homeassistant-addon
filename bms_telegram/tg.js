@@ -157,15 +157,19 @@ export function createTelegram({ apiId, apiHash, session = "" }) {
       return person(await call(() => client.getMe()));
     },
     async contacts() {
-      const result = await call(() => client.invoke(new Api.contacts.GetContacts({ hash: bigInt(0) })));
+      const result = await call(() => timed(client.invoke(new Api.contacts.GetContacts({ hash: bigInt(0) }))));
       return (result.users || []).map(person).filter(Boolean);
     },
     async search(q) {
-      const result = await call(() => client.invoke(new Api.contacts.Search({ q, limit: 20 })));
+      const result = await call(() => timed(client.invoke(new Api.contacts.Search({ q, limit: 20 }))).catch((error) => {
+        // Not a failure: Telegram does not search for so few letters, there is nobody to show.
+        if (/^(?:QUERY_TOO_SHORT|SEARCH_QUERY_EMPTY)$/u.test(error?.errorMessage || "")) return { users: [] };
+        throw error;
+      }));
       return (result.users || []).map(person).filter(Boolean);
     },
     async dialogs(limit = 100) {
-      const list = await call(() => client.getDialogs({ limit }));
+      const list = await call(() => timed(client.getDialogs({ limit })));
       return list.filter((d) => d.isUser && d.entity).map((d) => ({ ...person(d.entity), lastAt: (d.date || 0) * 1000 })).filter((d) => d.id);
     },
     async importContact(phone, firstName, lastName = "") {

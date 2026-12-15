@@ -105,3 +105,11 @@ test("media: the file of this chat is streamed in parts; an id from another chat
   assert.equal(asked.filter((r) => r.className === "upload.GetFile").length, 2);
   assert.equal(await tg.media({ ...REF, id: "8" }, 5), null);
 });
+
+test("search: too few letters is an empty answer, any other refusal is an error", async (t) => {
+  let refusal = "QUERY_TOO_SHORT";
+  const { tg } = offline(t, () => { throw Object.assign(new Error(refusal), { errorMessage: refusal }); });
+  assert.deepEqual(await tg.search("ab"), []);
+  refusal = "INTERNAL";
+  await assert.rejects(tg.search("abc"), { code: "TELEGRAM_FAILED" });
+});

@@ -168,6 +168,18 @@ export function createTelegram({ apiId, apiHash, session = "" }) {
       }));
       return (result.users || []).map(person).filter(Boolean);
     },
+    // Who exactly has this nick: a person, { kind } for what is not a person, null when Telegram says nobody has it.
+    async resolve(username) {
+      const result = await call(() => timed(client.invoke(new Api.contacts.ResolveUsername({ username }))).catch((error) => {
+        if (/^USERNAME_(?:NOT_OCCUPIED|INVALID)$/u.test(error?.errorMessage || "")) return null;
+        throw error;
+      }));
+      if (!result) return null;
+      if (result.peer?.className !== "PeerUser") return { kind: (result.chats || [])[0]?.broadcast ? "channel" : "group" };
+      const found = person((result.users || []).find((user) => String(user.id) === String(result.peer.userId)));
+      if (!found) throw mapError(new Error("EMPTY_ANSWER"));
+      return found;
+    },
     async dialogs(limit = 100) {
       const list = await call(() => timed(client.getDialogs({ limit })));
       return list.filter((d) => d.isUser && d.entity).map((d) => ({ ...person(d.entity), lastAt: (d.date || 0) * 1000 })).filter((d) => d.id);

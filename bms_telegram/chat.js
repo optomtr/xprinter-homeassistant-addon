@@ -9,7 +9,7 @@ import { ApiError } from "./errors.js";
 const DAY = 86_400_000;
 export const CHAT = { syncMs: 5 * 60_000, retryMs: 60_000, reconnectGapMs: 15_000, gapMs: 1000, batch: 100, page: 100, catchUpMax: 500, keepMs: 30 * DAY, mediaMax: 20 * 1024 * 1024 };
 // Telegram's own service accounts (login codes arrive from 777000) must never be readable from the ERP.
-const SERVICE_IDS = new Set(["777000", "42777", "333000"]);
+export const SERVICE_IDS = new Set(["777000", "42777", "333000"]);
 
 const INLINE_TYPES = new Set(["image/jpeg", "image/png", "image/webp", "image/gif", "audio/ogg", "audio/mpeg", "audio/mp4", "audio/x-m4a", "audio/aac", "audio/wav", "audio/x-wav", "audio/flac", "video/mp4", "video/webm", "video/quicktime"]);
 const FILE_TYPES = /^(?:application\/(?:pdf|zip|msword|vnd\.[\w.-]+)|text\/plain)$/u;

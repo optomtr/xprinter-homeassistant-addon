@@ -12,7 +12,9 @@ export const err = (code, extra = {}) => Object.assign(new Error(code), { code, 
 
 export function fakeState() {
   const state = {
-    clients: [], chats: {}, calls: [], readErrors: [], contactErrors: [], searchErrors: [], importErrors: [], found: [], searches: 0, marks: [],
+    clients: [], chats: {}, calls: [], readErrors: [], contactErrors: [], searchErrors: [], importErrors: [], found: [], searches: 0, resolves: [], resolveErrors: [],
+    nicks: { bahtiyor_yu: { id: "501", accessHash: "5001", name: "Бахтиёр Ю.", username: "bahtiyor_yu", phone: "" }, stranger_1: { id: "880", accessHash: "88", name: "Незнакомый", username: "main_nick", phone: "" },
+      some_bot: { id: "900", accessHash: "9", name: "Bot", username: "some_bot", bot: true }, news: { kind: "channel" }, neighbours: { kind: "group" }, telegram_svc: { id: "777000", accessHash: "1", name: "Telegram" } }, marks: [],
     created: [], sends: [], logouts: 0, mid: 100, readMax: 0, twoFa: false, revoked: false, sendErrors: [],
     contacts: [
       { id: "501", accessHash: "5001", name: "Бахтиёр Ю.", username: "bahtiyor_yu", phone: "998974102233" },
@@ -73,6 +75,7 @@ export function fakeTelegram(state) {
       exportSession: () => SESSION,
       me: async () => ME,
       contacts: async () => { const fail = state.contactErrors.shift(); if (fail) throw fail; return state.contacts; },
+      resolve: async (nick) => { state.resolves.push(nick); const fail = state.resolveErrors.shift(); if (fail) throw fail; return state.nicks[nick] || null; },
       search: async () => { state.searches++; const fail = state.searchErrors.shift(); if (fail) throw fail; return state.found; },
       dialogs: async () => state.dialogs,
       importContact: async (phone) => { const fail = state.importErrors.shift(); if (fail) throw fail; return state.importable[phone] || null; },

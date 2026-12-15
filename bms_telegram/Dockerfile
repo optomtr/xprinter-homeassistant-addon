@@ -10,7 +10,7 @@ LABEL io.hass.version="${BUILD_VERSION}" io.hass.type="app" io.hass.arch="${BUIL
 WORKDIR /app
 ENV NODE_ENV=production DATA_DIR=/data HTTP_HOST=0.0.0.0
 COPY --from=deps /app/node_modules ./node_modules
-COPY package.json main.js app.js service.js chat.js store.js tg.js errors.js ./
+COPY package.json main.js app.js service.js find.js chat.js store.js tg.js errors.js ./
 COPY public ./public
 RUN mkdir -p /data
 EXPOSE 3000 8099

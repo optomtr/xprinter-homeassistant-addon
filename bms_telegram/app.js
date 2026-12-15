@@ -64,7 +64,7 @@ export async function startApp(options) {
     if (!apiAuthenticated(req)) return json(res, 401, { error: "invalid_api_key" });
     if (method === "GET" && path === "/api/erp/status") return json(res, 200, service.status());
     if (method === "GET" && path === "/api/erp/contacts") {
-      return json(res, 200, await service.searchContacts({ q: url.searchParams.get("q") || "", phone: url.searchParams.get("phone") || "" }));
+      return json(res, 200, await service.searchContacts({ q: url.searchParams.get("q") || "", phone: url.searchParams.get("phone") || "", exact: url.searchParams.get("exact") === "1" }));
     }
     if (method === "POST" && path === "/api/erp/contacts/import") return json(res, 200, await service.importContact(await readJson(req)));
     if (method === "POST" && path === "/api/erp/send") return json(res, 200, await service.send(await readJson(req)));

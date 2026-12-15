@@ -113,3 +113,20 @@ test("search: too few letters is an empty answer, any other refusal is an error"
   refusal = "INTERNAL";
   await assert.rejects(tg.search("abc"), { code: "TELEGRAM_FAILED" });
 });
+
+test("resolve: a person, not a person, nobody, a failure — four different answers", async (t) => {
+  const person = new Api.User({ id: bigInt(REF.id), accessHash: bigInt(1), firstName: "Имя", username: "nick_1" });
+  const channel = (broadcast) => ({ peer: new Api.PeerChannel({ channelId: bigInt(3) }), users: [], chats: [{ className: "Channel", broadcast }] });
+  let answer;
+  const { tg, asked } = offline(t, () => { if (typeof answer === "string") throw Object.assign(new Error(answer), { errorMessage: answer }); return answer; });
+  answer = { peer: user, users: [person], chats: [] };
+  assert.equal((await tg.resolve("nick_1")).id, REF.id);
+  assert.equal(asked[0].className, "contacts.ResolveUsername");
+  answer = channel(true);
+  assert.deepEqual(await tg.resolve("news"), { kind: "channel" });
+  answer = channel(false);
+  assert.deepEqual(await tg.resolve("chat"), { kind: "group" });
+  for (answer of ["USERNAME_NOT_OCCUPIED", "USERNAME_INVALID"]) assert.equal(await tg.resolve("nobody"), null);
+  answer = "INTERNAL";
+  await assert.rejects(tg.resolve("nobody"), { code: "TELEGRAM_FAILED" });
+});

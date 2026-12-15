@@ -1,11 +1,14 @@
 // The account: login, contact search, sending with limits. Telegram itself is behind telegramFactory (tg.js).
 import { kv as kvStore, sessionFiles, signPeer, verifyPeer } from "./store.js";
 import { ApiError, mapTelegramError } from "./errors.js";
-import { createChats } from "./chat.js";
+import { SERVICE_IDS, createChats } from "./chat.js";
+import { fullPhone, parseExact } from "./find.js";
 
 export const VERSION = "0.2.1";
 export const LIMITS = { hourMax: 20, gapMs: 3000, newMax: 5, floodRetryMaxS: 10, textMax: 1000 };
 const HOUR = 3_600_000;
+// ResolveUsername has the hardest limits in Telegram: an answer is remembered for a day, «no such nick» for 10 minutes.
+const NICK_KEEP = { found: 24 * HOUR, absent: 10 * 60_000, max: 500 };
 const RETENTION = 90 * 86_400_000;
 
 const digits = (value) => String(value || "").replace(/\D/gu, "");
@@ -29,6 +32,7 @@ export function createService({ db, dataDir, apiId, apiHash, telegramFactory, no
   let login = null;         // { tg, phone, phoneCodeHash, stage }
   let cache = { contacts: null, contactsAt: 0, dialogs: null, dialogsAt: 0 };
   let queue = Promise.resolve();
+  const nicks = new Map();  // nick → { until, answer: Promise }; memory only, these people are not watched
 
   const q = {
     byKey: db.prepare("SELECT * FROM messages WHERE key = ? AND status != 'failed'"),
@@ -74,7 +78,8 @@ export function createService({ db, dataDir, apiId, apiHash, telegramFactory, no
     tg = null;
     files.wipe();
     kv.del("account");
-    for (const kind of ["chat", "people", "search", "import"]) kv.del(`flood:${kind}`);
+    for (const kind of ["chat", "people", "search", "import", "nick"]) kv.del(`flood:${kind}`);
+    nicks.clear();
     chats.wipe();
     cache = { contacts: null, contactsAt: 0, dialogs: null, dialogsAt: 0 };
   }
@@ -212,12 +217,49 @@ export function createService({ db, dataDir, apiId, apiHash, telegramFactory, no
   function item(peer, flags, match) {
     return {
       peer: signPeer(files.peerKey(), peer), name: peer.name || "", username: peer.username || "", phoneMasked: maskPhone(peer.phone),
-      inContacts: !!flags.inContacts, hasChat: !!flags.hasChat, lastAt: flags.lastAt || null, match, chat: chats.chatKey(peer.id),
+      inContacts: !!flags.inContacts, hasChat: !!flags.hasChat, lastAt: flags.lastAt || null, match, exact: !!flags.exact, chat: chats.chatKey(peer.id),
     };
   }
 
-  async function searchContacts({ q: query = "", phone = "" }) {
-    const text = String(query || "").trim().toLowerCase().replace(/^@/u, "").slice(0, 64);
+  // What Telegram says about a nick: a person, { kind: bot | channel | group } or null — nobody has it.
+  function nickAnswer(nick) {
+    const known = nicks.get(nick);
+    if (known && known.until > now()) return known.answer;
+    const entry = { until: Infinity };     // two requests at once ask Telegram once
+    entry.answer = asking("nick", (c) => c.resolve(nick)).then(
+      (found) => { entry.until = now() + (found ? NICK_KEEP.found : NICK_KEEP.absent); return found; },
+      (error) => { if (nicks.get(nick) === entry) nicks.delete(nick); throw error; },      // a failure is not an answer
+    );
+    nicks.delete(nick);
+    nicks.set(nick, entry);
+    if (nicks.size > NICK_KEEP.max) nicks.delete(nicks.keys().next().value);
+    return entry.answer;
+  }
+
+  // The «Telegram» field of a lead names one person: that person, a proven «nobody» or a refusal — never somebody similar.
+  async function findExact(target) {
+    if (!connected()) throw new ApiError(409, "not_connected");
+    if (target.notPerson) throw new ApiError(422, "not_person", { kind: "link" });
+    if (target.nick !== undefined && !target.possible) return { items: [], resolved: false };
+    let found = target.nick === undefined ? null : await nickAnswer(target.nick);
+    if (target.nick !== undefined && !found) return { items: [], resolved: false };
+    const kind = found && (found.kind || (found.bot ? "bot" : found.self ? "self" : found.support || SERVICE_IDS.has(found.id) ? "service" : null));
+    if (kind) throw new ApiError(422, "not_person", { kind });
+    const [contacts, dialogs] = await asking("people", (c) => Promise.all([contactsCached(c), dialogsCached(c)]));
+    // A number is looked up among known people only; whether a stranger's number has Telegram is for /contacts/import.
+    if (!found) found = [...contacts, ...dialogs].find((p) => p.phone && fullPhone(p.phone) === target.phone && !p.bot && !p.self);
+    if (!found) return { items: [], resolved: null };
+    const contact = contacts.find((p) => p.id === found.id);
+    const dialog = dialogs.find((p) => p.id === found.id);
+    // A person may have several nicks: show the one that was asked for, Telegram has just confirmed it.
+    const peer = { ...found, phone: found.phone || contact?.phone || "", username: target.nick || found.username };
+    return { items: [item(peer, { inContacts: !!contact, hasChat: !!dialog, lastAt: dialog?.lastAt, exact: true }, target.nick ? "username" : "phone")], resolved: true };
+  }
+
+  async function searchContacts({ q: query = "", phone = "", exact = false }) {
+    const target = parseExact(query, exact);
+    if (target) return findExact(target);
+    const text = String(query || "").trim().toLowerCase().slice(0, 64);
     const want = tail9(phone);
     const [contacts, dialogs] = await asking("people", (c) => Promise.all([contactsCached(c), dialogsCached(c)]));
     let searchError = null;
@@ -244,7 +286,7 @@ export function createService({ db, dataDir, apiId, apiHash, telegramFactory, no
     if (searchError && !scored.some((s) => s.match === "phone" || s.peer.username?.toLowerCase() === text)) throw searchError;
     const rank = { phone: 0, username: 1, name: 2 };
     scored.sort((a, b) => rank[a.match] - rank[b.match] || (b.flags.lastAt || 0) - (a.flags.lastAt || 0));
-    return { items: scored.slice(0, 20).map((s) => item(s.peer, s.flags, s.match)) };
+    return { items: scored.slice(0, 20).map((s) => item(s.peer, { ...s.flags, exact: s.match === "phone" ? fullPhone(s.peer.phone) === fullPhone(phone) : !!text && s.peer.username?.toLowerCase() === text }, s.match)) };
   }
 
   async function importContact({ phone, name }) {
@@ -257,7 +299,7 @@ export function createService({ db, dataDir, apiId, apiHash, telegramFactory, no
     if (!user) throw new ApiError(404, "not_on_telegram");
     q.addNew.run(tashkentDay(now()), user.id);
     cache.contacts = null;
-    return { item: item(user, { inContacts: true }, "phone") };
+    return { item: item(user, { inContacts: true, exact: true }, "phone") };
   }
 
   // ── Sending: one message to one person, strictly one at a time ──

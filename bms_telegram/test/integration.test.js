@@ -209,12 +209,12 @@ test("a failed search is a refusal, never «not found»; an empty list is Telegr
   s.state.searchErrors.push(err("TELEGRAM_FAILED"));
   assert.equal((await find("bahtiyor")).status, 502, "somebody similar is not the person asked for");
   s.state.searchErrors.push(err("FLOOD_WAIT", { seconds: 40 }));
-  const flood = await find("@nobody_here");
+  const flood = await find("nobody_here");
   assert.deepEqual([flood.status, flood.body], [429, { error: "flood_wait", retryAt: s.clock.t + 40_000 }]);
   const asked = s.state.searches;
   assert.equal((await find("nobody_here")).status, 429);
   assert.equal(s.state.searches, asked, "Telegram is not asked while it wants a pause");
-  assert.equal((await find("@Bahtiyor_Yu")).body.items[0].username, "bahtiyor_yu", "the exact person is known without the search");
+  assert.equal((await find("Bahtiyor_Yu")).body.items[0].username, "bahtiyor_yu", "the exact person is known without the search");
   assert.equal((await find("nobody_here", "+998974102233")).body.items[0].match, "phone");
   assert.equal((await find("", "+998900000000")).status, 200, "looking up a phone does not need the search");
   assert.equal((await s.api("/api/erp/status")).body.floodUntil, null, "sending is not stopped");
